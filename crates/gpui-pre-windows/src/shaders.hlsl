@@ -914,6 +914,10 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 **
 */
 
+// Values of `ShadowMode` in scene.rs. The remaining one, a plain drop shadow, needs no check.
+static const uint SHADOW_INSET = 1u;
+static const uint SHADOW_CLIPPED_DROP = 2u;
+
 struct Shadow {
     uint order;
     float blur_radius;
@@ -923,7 +927,7 @@ struct Shadow {
     Hsla color;
     Bounds element_bounds;
     Corners element_corner_radii;
-    uint inset;
+    uint mode;
     uint pad; // align to 8 bytes
 };
 
@@ -948,7 +952,7 @@ ShadowVertexOutput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id: 
     Shadow shadow = shadows[shadow_id];
 
     Bounds bounds;
-    if (shadow.inset == 1u) {
+    if (shadow.mode == SHADOW_INSET) {
         bounds = shadow.element_bounds;
     } else {
         // Leave room for the gaussian tail outside the shadow rect.
@@ -1000,14 +1004,14 @@ float4 shadow_shade_impl(Shadow shadow, float2 local_position, float4 color) {
         }
     }
 
-    if (shadow.inset == 1u) {
+    if (shadow.mode == SHADOW_INSET) {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
         alpha = 1.0 - alpha;
         float element_distance = quad_sdf(local_position, shadow.element_bounds,
                                           shadow.element_corner_radii);
         alpha *= saturate(0.5 - element_distance);
-    } else if (shadow.inset == 2u) {
+    } else if (shadow.mode == SHADOW_CLIPPED_DROP) {
         // Outer shadows are not painted under the element, as in CSS.
         alpha *= saturate(0.5 + quad_sdf(local_position, shadow.element_bounds,
                                          shadow.element_corner_radii));
@@ -1488,7 +1492,7 @@ ShadowTransformedVertexOutput shadow_transformed_vertex(uint vertex_id: SV_Verte
     SpatialState spatial = spatial_states[shadow.order - 1u];
 
     Bounds bounds;
-    if (shadow.inset == 1u) {
+    if (shadow.mode == SHADOW_INSET) {
         bounds = shadow.element_bounds;
     } else {
         float margin = 3.0 * shadow.blur_radius;

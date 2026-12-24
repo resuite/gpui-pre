@@ -389,6 +389,7 @@ impl Primitive {
             Self::SubpixelSprite(value) => {
                 value.transformation.transform_scaled_bounds(value.bounds)
             }
+            Self::Shadow(shadow) => shadow.painted_bounds(),
             _ => *self.bounds(),
         };
         matrix.transform_scaled_bounds(bounds.intersect(&self.content_mask().bounds))
@@ -791,6 +792,18 @@ impl From<Underline> for Primitive {
     }
 }
 
+/// Where a [`Shadow`] is painted relative to its element. The shaders mirror these values.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ShadowMode {
+    /// Outside the element and under it, for an element with an opaque background.
+    Drop = 0,
+    /// Inside the element.
+    Inset = 1,
+    /// Only outside the element, whose background would let the shadow show through.
+    ClippedDrop = 2,
+}
+
 #[derive(Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -803,11 +816,22 @@ pub struct Shadow {
     pub color: Hsla,
     pub element_bounds: Bounds<ScaledPixels>,
     pub element_corner_radii: Corners<ScaledPixels>,
-    /// 0 = drop shadow (rendered behind an opaque element), 1 = inset shadow (rendered inside),
-    /// 2 = drop shadow clipped out of the element, whose background would let it show through.
-    pub inset: u32,
+    pub mode: ShadowMode,
     pub pad: u32, // align to 8 bytes
     pub spatial_id: SpatialId,
+}
+
+impl Shadow {
+    /// The area the shaders fill, which `bounds` alone does not describe: an inset shadow
+    /// surrounds its bounds, and a blur reaches past them.
+    fn painted_bounds(&self) -> Bounds<ScaledPixels> {
+        match self.mode {
+            ShadowMode::Inset => self.element_bounds,
+            ShadowMode::Drop | ShadowMode::ClippedDrop => {
+                self.bounds.dilate(ScaledPixels(3. * self.blur_radius.0))
+            }
+        }
+    }
 }
 
 impl From<Shadow> for Primitive {

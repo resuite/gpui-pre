@@ -742,12 +742,12 @@ impl Style {
             ));
         }
 
-        window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);
+        let border_widths = self.border_widths.to_pixels(rem_size);
+        window.paint_inset_shadows(bounds, corner_radii, border_widths, &self.box_shadow);
 
         continuation(window, cx);
 
         if self.is_border_visible() {
-            let border_widths = self.border_widths.to_pixels(rem_size);
             let mut background = self.border_color.unwrap_or_default();
             background.a = 0.;
             window.paint_quad(quad(

@@ -1053,6 +1053,21 @@ mod tests {
     }
 
     #[test]
+    fn test_background_is_opaque() {
+        let clear = black().opacity(0.5);
+        let gradient = |from: Hsla, to: Hsla| {
+            linear_gradient(0., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
+        };
+        assert!(Background::from(black()).is_opaque());
+        assert!(!Background::from(clear).is_opaque());
+        assert!(gradient(black(), white()).is_opaque());
+        assert!(!gradient(black(), clear).is_opaque());
+        // The gaps in a pattern let the background behind show.
+        assert!(!pattern_slash(black(), 1., 1.).is_opaque());
+        assert!(!checkerboard(black(), 1.).is_opaque());
+    }
+
+    #[test]
     fn test_rgba_alpha() {
         let color = Rgba {
             r: 0.2,

@@ -193,7 +193,7 @@ struct GpuShadow {
     color: gpui::Hsla,
     element_bounds: Bounds<ScaledPixels>,
     element_corner_radii: gpui::Corners<ScaledPixels>,
-    inset: u32,
+    mode: u32,
     pad: u32,
 }
 
@@ -208,7 +208,7 @@ impl From<&gpui::Shadow> for GpuShadow {
             color: value.color,
             element_bounds: value.element_bounds,
             element_corner_radii: value.element_corner_radii,
-            inset: value.inset,
+            mode: value.mode as u32,
             pad: value.pad,
         }
     }

@@ -16,13 +16,14 @@ use crate::{
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
     Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
     RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    StrikethroughStyle, Style, SubpixelSprite, SubscriberSet, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowOptions, WindowParams, WindowTextSystem,
-    point, prelude::*, px, rems, size, transparent_black,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, ShadowMode,
+    SharedString, Size, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowOptions, WindowParams, WindowTextSystem, point, prelude::*, px, rems, size,
+    transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -4310,9 +4311,68 @@ impl Window {
         result
     }
 
+    /// Resolves a shadow against its already snapped element, returning the shadow's bounds,
+    /// corner radii, and blur in device pixels, or `None` when it has no visible part.
+    /// `spread` is the distance the shadow's edges move outward from the element's.
+    fn shadow_geometry(
+        &self,
+        element_bounds: Bounds<ScaledPixels>,
+        element_corner_radii: Corners<ScaledPixels>,
+        shadow: &BoxShadow,
+        spread: Pixels,
+    ) -> Option<(Bounds<ScaledPixels>, Corners<ScaledPixels>, ScaledPixels)> {
+        let scale_factor = self.scale_factor();
+        let mut blur_radius = shadow.blur_radius.scale(scale_factor);
+        // Too small to see, and squaring it in the shader could underflow to zero.
+        if blur_radius.0 < 0.01 {
+            blur_radius = ScaledPixels(0.);
+        }
+        // Sharp edges land on device pixels, so a ring is equally wide on every side.
+        let length = |value: Pixels| {
+            if blur_radius.0 == 0. {
+                let snapped = round_stroke_to_device_pixel(value.0.abs(), scale_factor);
+                ScaledPixels(snapped.copysign(value.0))
+            } else {
+                value.scale(scale_factor)
+            }
+        };
+        let offset = shadow.offset.map(length);
+        let spread = length(spread);
+        // Without an offset or blur, only a drop shadow that grows or an inset hole that shrinks
+        // leaves anything to see.
+        let is_covered = blur_radius.0 == 0.
+            && offset.x.0 == 0.
+            && offset.y.0 == 0.
+            && if shadow.inset {
+                spread.0 >= 0.
+            } else {
+                spread.0 <= 0.
+            };
+        if is_covered {
+            return None;
+        }
+
+        // CSS keeps square corners square, and eases small radii in to avoid a jump from zero.
+        let corner_radii = element_corner_radii.map(|radius| {
+            let (radius, spread) = (radius.0, spread.0);
+            ScaledPixels(if radius <= 0. {
+                0.
+            } else if radius < spread {
+                radius + spread * (1. + (radius / spread - 1.).powi(3))
+            } else {
+                (radius + spread).max(0.)
+            })
+        });
+        let bounds = (element_bounds + offset).dilate(spread);
+        Some((bounds, corner_radii, blur_radius))
+    }
+
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
     /// after the element's background so they layer on top of the fill.
+    ///
+    /// As in CSS, shadows never show through the element. Pass `opaque_background` when its
+    /// background hides them anyway, which avoids a light seam along rounded corners.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_drop_shadows(
@@ -4324,48 +4384,41 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
-        let element_bounds = self.cover_bounds(bounds);
-        let element_corner_radii = corner_radii.scale(scale_factor);
-        // Under an opaque background the overlap is invisible, and keeping it avoids a light
-        // antialiasing seam along rounded corners.
-        let inset = if opaque_background && opacity == 1. {
-            0
+        let element_bounds = self.snap_bounds(bounds);
+        let element_corner_radii = corner_radii.scale(self.scale_factor());
+        let mode = if opaque_background && opacity == 1. {
+            ShadowMode::Drop
         } else {
-            2
+            ShadowMode::ClippedDrop
         };
         for shadow in shadows {
             if shadow.inset {
                 continue;
             }
-            let shadow_bounds = (bounds + shadow.offset).dilate(shadow.spread_radius);
-            // Rounded corners follow the spread, so a ring keeps an even width.
-            let spread_radius = |radius: Pixels| {
-                if radius > Pixels::ZERO {
-                    (radius + shadow.spread_radius).max(Pixels::ZERO)
-                } else {
-                    radius
-                }
+            let Some((bounds, corner_radii, blur_radius)) = self.shadow_geometry(
+                element_bounds,
+                element_corner_radii,
+                shadow,
+                shadow.spread_radius,
+            ) else {
+                continue;
             };
-            let shadow_corner_radii = Corners {
-                top_left: spread_radius(corner_radii.top_left),
-                top_right: spread_radius(corner_radii.top_right),
-                bottom_right: spread_radius(corner_radii.bottom_right),
-                bottom_left: spread_radius(corner_radii.bottom_left),
-            };
+            if bounds.is_empty() {
+                continue;
+            }
             self.next_frame.scene.insert_primitive(Shadow {
                 spatial_id: crate::SpatialId::IDENTITY,
                 order: 0,
-                blur_radius: shadow.blur_radius.scale(scale_factor),
-                bounds: self.cover_bounds(shadow_bounds),
+                blur_radius,
+                bounds,
                 content_mask,
-                corner_radii: shadow_corner_radii.scale(scale_factor),
+                corner_radii,
                 color: shadow.color.opacity(opacity),
                 element_bounds,
                 element_corner_radii,
-                inset,
+                mode,
                 pad: 0,
             });
         }
@@ -4374,44 +4427,68 @@ impl Window {
     /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
     /// be called after the element's background so the shadow layers on top of the fill.
     /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
+    ///
+    /// `bounds` and `corner_radii` are the element's outer ones; as in CSS, the shadows start at
+    /// the inner edge of its border.
     pub fn paint_inset_shadows(
         &mut self,
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
+        border_widths: Edges<Pixels>,
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
 
-        let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
-        let element_bounds = self.cover_bounds(bounds);
-        let element_corner_radii = corner_radii.scale(scale_factor);
+        let outer_bounds = self.snap_bounds(bounds);
+        let borders = self.snap_border_widths(border_widths);
+        let element_bounds = Bounds::from_corners(
+            outer_bounds.origin + point(borders.left, borders.top),
+            outer_bounds.bottom_right() - point(borders.right, borders.bottom),
+        );
+        if element_bounds.is_empty() {
+            return;
+        }
+        // Between borders of different widths, the wider one decides the inner radius.
+        let outer_radii = corner_radii.scale(self.scale_factor());
+        let inner_radius = |radius: ScaledPixels, first: ScaledPixels, second: ScaledPixels| {
+            ScaledPixels((radius.0 - first.0.max(second.0)).max(0.))
+        };
+        let element_corner_radii = Corners {
+            top_left: inner_radius(outer_radii.top_left, borders.top, borders.left),
+            top_right: inner_radius(outer_radii.top_right, borders.top, borders.right),
+            bottom_right: inner_radius(outer_radii.bottom_right, borders.bottom, borders.right),
+            bottom_left: inner_radius(outer_radii.bottom_left, borders.bottom, borders.left),
+        };
         for shadow in shadows {
             if !shadow.inset {
                 continue;
             }
-            let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
-            // Clamp at zero so a large spread can't produce negative radii, which would
-            // break the SDF in the shader.
-            let zero = Pixels::ZERO;
-            let hole_corner_radii = Corners {
-                top_left: (corner_radii.top_left - shadow.spread_radius).max(zero),
-                top_right: (corner_radii.top_right - shadow.spread_radius).max(zero),
-                bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
-                bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
+            let Some((mut hole, corner_radii, blur_radius)) = self.shadow_geometry(
+                element_bounds,
+                element_corner_radii,
+                shadow,
+                -shadow.spread_radius,
+            ) else {
+                continue;
             };
+            if hole.is_empty() {
+                // The shadow fills the element. Keep the empty hole clear of its pixels.
+                let clearance = point(ScaledPixels(2.), ScaledPixels(2.));
+                hole = Bounds::new(element_bounds.origin - clearance, Size::default());
+            }
             self.next_frame.scene.insert_primitive(Shadow {
                 spatial_id: crate::SpatialId::IDENTITY,
                 order: 0,
-                blur_radius: shadow.blur_radius.scale(scale_factor),
-                bounds: self.cover_bounds(hole),
+                blur_radius,
+                bounds: hole,
                 content_mask,
-                corner_radii: hole_corner_radii.scale(scale_factor),
+                corner_radii,
                 color: shadow.color.opacity(opacity),
                 element_bounds,
                 element_corner_radii,
-                inset: 1,
+                mode: ShadowMode::Inset,
                 pad: 0,
             });
         }
@@ -7596,13 +7673,13 @@ mod tests {
     };
 
     use crate::{
-        AnyWindowHandle, AppContext as _, Bounds, BoxShadow, Context, DispatchPhase, DragMoveEvent,
-        Empty, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
-        InputEvent as _, InteractiveElement as _, IntoElement, LongPressEvent, MouseButton,
-        MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, RequestFrameOptions,
-        StatefulInteractiveElement as _, Styled, TestAppContext, TouchDragEvent, TouchEvent,
-        TouchId, TouchPhase, Window, WindowAppearance, WindowOptions, black, canvas, div, point,
-        px, size, white,
+        AnyWindowHandle, AppContext as _, Bounds, BoxShadow, Context, DispatchPhase, Div,
+        DragMoveEvent, Empty, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
+        FocusHandle, InputEvent as _, InteractiveElement as _, IntoElement, LongPressEvent,
+        MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Quad, Render,
+        RequestFrameOptions, ScaledPixels, Shadow, ShadowMode, StatefulInteractiveElement as _,
+        Styled, TestAppContext, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Window,
+        WindowAppearance, WindowOptions, black, canvas, div, point, px, size, white,
     };
 
     struct EmptyView;
@@ -7613,38 +7690,167 @@ mod tests {
         }
     }
 
-    struct ShadowView;
+    struct ShadowView(fn() -> Vec<Div>);
 
     impl Render for ShadowView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            let ring = BoxShadow {
-                color: black(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(2.),
-                inset: false,
-            };
-            let shadowed = move || div().size(px(20.)).shadow(vec![ring.clone()]);
+            div().size_full().children((self.0)())
+        }
+    }
+
+    fn box_shadow(x: f32, y: f32, blur: f32, spread: f32, inset: bool) -> BoxShadow {
+        BoxShadow {
+            color: black(),
+            offset: point(px(x), px(y)),
+            blur_radius: px(blur),
+            spread_radius: px(spread),
+            inset,
+        }
+    }
+
+    /// Paints the elements and returns the frame's shadows and quads in insertion order.
+    fn paint_shadows(
+        cx: &mut TestAppContext,
+        elements: fn() -> Vec<Div>,
+    ) -> (Vec<Shadow>, Vec<Quad>, f32) {
+        let (_, cx) = cx.add_window_view(|_, _| ShadowView(elements));
+        cx.update(|window, _| {
+            let scene = &window.rendered_frame.scene;
+            let (mut shadows, mut quads) = (scene.shadows.clone(), scene.quads.clone());
+            shadows.sort_by_key(|shadow| shadow.order);
+            quads.sort_by_key(|quad| quad.order);
+            (shadows, quads, window.scale_factor())
+        })
+    }
+
+    #[gpui::test]
+    fn drop_shadows_are_clipped_out_of_see_through_elements(cx: &mut TestAppContext) {
+        let modes = |cx: &mut TestAppContext, elements| {
+            let (shadows, _, _) = paint_shadows(cx, elements);
+            shadows.iter().map(|shadow| shadow.mode).collect::<Vec<_>>()
+        };
+        fn ring() -> Div {
             div()
-                .child(shadowed().rounded(px(6.)).bg(white()))
-                .child(shadowed().rounded(px(6.)))
-                .child(shadowed().bg(white().opacity(0.5)))
-                .child(shadowed().bg(white()).opacity(0.5))
+                .size(px(20.))
+                .shadow(vec![box_shadow(0., 0., 0., 2., false)])
+        }
+        assert_eq!(modes(cx, || vec![ring().bg(white())]), [ShadowMode::Drop]);
+        for elements in [
+            || vec![ring()],
+            || vec![ring().bg(white().opacity(0.5))],
+            || vec![ring().bg(white()).opacity(0.5)],
+        ] {
+            assert_eq!(modes(cx, elements), [ShadowMode::ClippedDrop]);
         }
     }
 
     #[gpui::test]
-    fn outer_shadows_follow_spread_and_skip_see_through_elements(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| ShadowView);
-        let shadows = cx.update(|window, _| {
-            let scale_factor = window.scale_factor();
-            let shadows = &window.rendered_frame.scene.shadows;
-            shadows
-                .iter()
-                .map(|shadow| (shadow.inset, shadow.corner_radii.top_left.0 / scale_factor))
-                .collect::<Vec<_>>()
+    fn shadow_corners_follow_css_spread(cx: &mut TestAppContext) {
+        fn corner(cx: &mut TestAppContext, elements: fn() -> Vec<Div>) -> f32 {
+            let (shadows, _, scale_factor) = paint_shadows(cx, elements);
+            assert_eq!(shadows.len(), 1);
+            shadows[0].corner_radii.top_left.0 / scale_factor
+        }
+        fn shadowed(radius: f32, spread: f32, inset: bool) -> Vec<Div> {
+            vec![
+                div()
+                    .size(px(40.))
+                    .rounded(px(radius))
+                    .shadow(vec![box_shadow(0., 4., 0., spread, inset)]),
+            ]
+        }
+        assert_eq!(corner(cx, || shadowed(6., 2., false)), 8.);
+        assert_eq!(corner(cx, || shadowed(6., -2., false)), 4.);
+        assert_eq!(corner(cx, || shadowed(2., 8., false)), 6.625);
+        assert_eq!(corner(cx, || shadowed(0., 8., false)), 0.);
+        assert_eq!(corner(cx, || shadowed(6., 2., true)), 4.);
+        assert_eq!(corner(cx, || shadowed(2., -8., true)), 6.625);
+        assert_eq!(corner(cx, || shadowed(0., -8., true)), 0.);
+    }
+
+    #[gpui::test]
+    fn shadows_line_up_with_an_element_between_device_pixels(cx: &mut TestAppContext) {
+        let (shadows, quads, scale_factor) = paint_shadows(cx, || {
+            vec![
+                div()
+                    .absolute()
+                    .left(px(10.3))
+                    .top(px(10.7))
+                    .w(px(39.8))
+                    .h(px(20.1))
+                    .bg(white().opacity(0.5))
+                    .shadow(vec![box_shadow(0., 0., 0., 1., false)]),
+            ]
         });
-        assert_eq!(shadows, vec![(0, 8.), (2, 8.), (2, 0.), (2, 0.)]);
+        assert_eq!(shadows[0].element_bounds, quads[0].bounds);
+        assert_eq!(
+            shadows[0].bounds,
+            quads[0].bounds.dilate(ScaledPixels(scale_factor))
+        );
+    }
+
+    #[gpui::test]
+    fn inset_shadows_start_inside_the_border(cx: &mut TestAppContext) {
+        let (shadows, quads, scale_factor) = paint_shadows(cx, || {
+            vec![
+                div()
+                    .size(px(40.))
+                    .rounded(px(8.))
+                    .bg(white())
+                    .border_1()
+                    .border_color(black())
+                    .shadow(vec![box_shadow(0., 1., 0., 0., true)]),
+            ]
+        });
+        assert_eq!(shadows[0].mode, ShadowMode::Inset);
+        assert_eq!(
+            shadows[0].element_bounds,
+            quads[0].bounds.dilate(ScaledPixels(-scale_factor))
+        );
+        assert_eq!(
+            shadows[0].element_corner_radii.top_left,
+            ScaledPixels(7. * scale_factor)
+        );
+    }
+
+    #[gpui::test]
+    fn shadows_paint_only_when_some_of_them_is_visible(cx: &mut TestAppContext) {
+        fn count(cx: &mut TestAppContext, elements: fn() -> Vec<Div>) -> usize {
+            paint_shadows(cx, elements).0.len()
+        }
+        fn shadowed(shadow: BoxShadow) -> Vec<Div> {
+            vec![div().size(px(20.)).shadow(vec![shadow])]
+        }
+        assert_eq!(count(cx, || shadowed(box_shadow(0., 0., 0., 1., false))), 1);
+        assert_eq!(count(cx, || shadowed(box_shadow(0., 0., 0., 1., true))), 1);
+        // An inset spread past the middle fills the element; a drop shadow shrinks to nothing.
+        assert_eq!(count(cx, || shadowed(box_shadow(0., 0., 0., 30., true))), 1);
+        assert_eq!(
+            count(cx, || shadowed(box_shadow(0., 0., 4., -30., false))),
+            0
+        );
+        // No offset, blur, or spread leaves the shadow exactly covered by the element.
+        assert_eq!(count(cx, || shadowed(box_shadow(0., 0., 0., 0., false))), 0);
+        assert_eq!(count(cx, || shadowed(box_shadow(0., 0., 0., 0., true))), 0);
+        assert_eq!(
+            count(cx, || shadowed(box_shadow(0., 0., 1e-20, 0., false))),
+            0
+        );
+    }
+
+    #[gpui::test]
+    fn blurred_shadow_edges_paint_over_earlier_siblings(cx: &mut TestAppContext) {
+        let (shadows, quads, _) = paint_shadows(cx, || {
+            vec![
+                div().size(px(20.)).bg(white()),
+                div()
+                    .absolute()
+                    .top(px(24.))
+                    .size(px(20.))
+                    .shadow(vec![box_shadow(0., 0., 4., 0., false)]),
+            ]
+        });
+        assert!(shadows[0].order > quads[0].order);
     }
 
     struct OpensWindowOnPaint {

@@ -7,7 +7,7 @@
   - `patches/gpui-pre-macos-embedded-runloop.patch`
   - `crates/gpui-pre/src/scene.rs`, `crates/gpui-pre/src/bounds_tree.rs`
   - 2D paint transforms across `crates/gpui-pre`, `crates/gpui-pre-apple`, `crates/gpui-pre-wgpu`, and `crates/gpui-pre-windows`
-  - CSS outer box shadow geometry in `crates/gpui-pre` and the three shader files
+  - CSS box shadow geometry in `crates/gpui-pre` and the three shader files
 
 The macOS patch touches only `src/platform.rs`. It adds an embedded macOS event-loop mode so GPUI can run inside a host process (Retend's Node/napi binding) instead of taking over the process with a blocking `CFRunLoopRun()`.
 
@@ -22,7 +22,7 @@ Apple, WGPU, and Windows are included here because that renderer contract change
 
 The Windows implementation targets Direct3D 11 (`vs_4_1`/`ps_4_1` so 10.1-level hardware stays supported). Instance records keep their upstream strides with the CPU-only draw order replaced by the spatial id; spatial states and ancestor clips upload to `t2`/`t3` and transformed draws select `*_transformed` shader entry points. Paths are baked on the CPU into the screen-space intermediate texture instead of growing new path shaders.
 
-The box shadow patch makes outer shadows follow CSS: rounded corners grow with the spread, and a shadow is clipped out of an element that would otherwise let it show through. `Shadow::inset` value `2` selects that clipping in the Metal, WGSL, and HLSL shaders. Elements with an opaque background keep the unclipped path, which avoids a light seam along antialiased corners.
+The box shadow patch makes shadows follow CSS: they line up with the element's snapped edges, corners follow the spread, drop shadows are clipped out of an element that would let them show through, and inset shadows start inside the border. `Shadow::mode` (`ShadowMode`) replaces `Shadow::inset` and selects the clipping in the Metal, WGSL, and HLSL shaders. Elements with an opaque background keep the unclipped path, which avoids a light seam along antialiased corners. Scene culling and ordering use the area a shadow really covers, including its blur.
 
 To refresh against a newer snapshot:
 

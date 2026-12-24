@@ -984,6 +984,10 @@ fn fmod(a: f32, b: f32) -> f32 {
 
 // --- shadows --- //
 
+// Values of `ShadowMode` in scene.rs. The remaining one, a plain drop shadow, needs no check.
+const SHADOW_INSET: u32 = 1u;
+const SHADOW_CLIPPED_DROP: u32 = 2u;
+
 struct Shadow {
     spatial_id: u32,
     blur_radius: f32,
@@ -992,12 +996,11 @@ struct Shadow {
     corner_radii: Corners,
     content_mask: Bounds,
     color: Hsla,
-    // Only consulted when `inset != 0u`: the element's own bounds, used as a rounded-rect
-    // clip that keeps the shadow inside (1) or outside (2) the element.
+    // Not consulted for a plain drop shadow: a rounded-rect clip that keeps the shadow inside
+    // the element's border (inset) or outside the element (clipped drop).
     element_bounds: Bounds,
     element_corner_radii: Corners,
-    // 0 = drop shadow, 1 = inset shadow, 2 = drop shadow clipped out of the element.
-    inset: u32,
+    mode: u32,
     pad: u32, // align to 8 bytes
 }
 
@@ -1015,7 +1018,7 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     var shadow = load_shadow(instance_id);
 
     var geometry: Bounds;
-    if (shadow.inset == 1u) {
+    if (shadow.mode == SHADOW_INSET) {
         geometry = shadow.element_bounds;
     } else {
         // Leave room for the gaussian tail outside the shadow rect.
@@ -1063,14 +1066,14 @@ fn shadow_fragment_impl(shadow: Shadow, local_position: vec2<f32>, color: vec4<f
         }
     }
 
-    if (shadow.inset == 1u) {
+    if (shadow.mode == SHADOW_INSET) {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
         alpha = 1.0 - alpha;
         let element_distance = quad_sdf(local_position, shadow.element_bounds,
                                         shadow.element_corner_radii);
         alpha *= saturate(0.5 - element_distance);
-    } else if (shadow.inset == 2u) {
+    } else if (shadow.mode == SHADOW_CLIPPED_DROP) {
         // Outer shadows are not painted under the element, as in CSS.
         alpha *= saturate(0.5 + quad_sdf(local_position, shadow.element_bounds,
                                          shadow.element_corner_radii));
@@ -1440,7 +1443,7 @@ fn vs_shadow_transformed(@builtin(vertex_index) vertex_id: u32, @builtin(instanc
     let spatial = load_spatial_state(spatial_word);
 
     var geometry: Bounds;
-    if (shadow.inset == 1u) {
+    if (shadow.mode == SHADOW_INSET) {
         geometry = shadow.element_bounds;
     } else {
         // Leave room for the gaussian tail outside the shadow rect.
