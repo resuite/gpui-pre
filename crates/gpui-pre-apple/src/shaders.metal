@@ -506,7 +506,7 @@ vertex ShadowVertexOutput shadow_vertex(
   GpuShadow shadow = shadows[shadow_id];
 
   Bounds_ScaledPixels bounds;
-  if (shadow.inset != 0u) {
+  if (shadow.inset == 1u) {
     bounds = shadow.element_bounds;
   } else {
     // Leave room for the gaussian tail outside the shadow rect.
@@ -576,13 +576,17 @@ float4 shadow_fragment_impl(GpuShadow shadow, float2 local_position, float4 colo
     }
   }
 
-  if (shadow.inset != 0u) {
+  if (shadow.inset == 1u) {
     // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
     // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
     alpha = 1. - alpha;
     float element_distance = quad_sdf(local_position, shadow.element_bounds,
                                       shadow.element_corner_radii);
     alpha *= saturate(0.5 - element_distance);
+  } else if (shadow.inset == 2u) {
+    // Outer shadows are not painted under the element, as in CSS.
+    alpha *= saturate(0.5 + quad_sdf(local_position, shadow.element_bounds,
+                                     shadow.element_corner_radii));
   }
 
   return color * float4(1., 1., 1., alpha);
@@ -1052,7 +1056,7 @@ vertex ShadowTransformedVertexOutput shadow_vertex_transformed(
   SpatialState spatial = spatial_states[shadow.spatial_id - 1];
 
   Bounds_ScaledPixels bounds;
-  if (shadow.inset != 0u) {
+  if (shadow.inset == 1u) {
     bounds = shadow.element_bounds;
   } else {
     // Leave room for the gaussian tail outside the shadow rect.

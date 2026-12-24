@@ -4320,6 +4320,7 @@ impl Window {
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
         shadows: &[BoxShadow],
+        opaque_background: bool,
     ) {
         self.invalidator.debug_assert_paint();
 
@@ -4328,22 +4329,43 @@ impl Window {
         let opacity = self.element_opacity();
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
+        // Under an opaque background the overlap is invisible, and keeping it avoids a light
+        // antialiasing seam along rounded corners.
+        let inset = if opaque_background && opacity == 1. {
+            0
+        } else {
+            2
+        };
         for shadow in shadows {
             if shadow.inset {
                 continue;
             }
             let shadow_bounds = (bounds + shadow.offset).dilate(shadow.spread_radius);
+            // Rounded corners follow the spread, so a ring keeps an even width.
+            let spread_radius = |radius: Pixels| {
+                if radius > Pixels::ZERO {
+                    (radius + shadow.spread_radius).max(Pixels::ZERO)
+                } else {
+                    radius
+                }
+            };
+            let shadow_corner_radii = Corners {
+                top_left: spread_radius(corner_radii.top_left),
+                top_right: spread_radius(corner_radii.top_right),
+                bottom_right: spread_radius(corner_radii.bottom_right),
+                bottom_left: spread_radius(corner_radii.bottom_left),
+            };
             self.next_frame.scene.insert_primitive(Shadow {
                 spatial_id: crate::SpatialId::IDENTITY,
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
                 bounds: self.cover_bounds(shadow_bounds),
                 content_mask,
-                corner_radii: corner_radii.scale(scale_factor),
+                corner_radii: shadow_corner_radii.scale(scale_factor),
                 color: shadow.color.opacity(opacity),
                 element_bounds,
                 element_corner_radii,
-                inset: 0,
+                inset,
                 pad: 0,
             });
         }
@@ -7574,12 +7596,13 @@ mod tests {
     };
 
     use crate::{
-        AnyWindowHandle, AppContext as _, Bounds, Context, DispatchPhase, DragMoveEvent, Empty,
-        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
+        AnyWindowHandle, AppContext as _, Bounds, BoxShadow, Context, DispatchPhase, DragMoveEvent,
+        Empty, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
         InputEvent as _, InteractiveElement as _, IntoElement, LongPressEvent, MouseButton,
         MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, RequestFrameOptions,
         StatefulInteractiveElement as _, Styled, TestAppContext, TouchDragEvent, TouchEvent,
-        TouchId, TouchPhase, Window, WindowAppearance, WindowOptions, canvas, div, point, px, size,
+        TouchId, TouchPhase, Window, WindowAppearance, WindowOptions, black, canvas, div, point,
+        px, size, white,
     };
 
     struct EmptyView;
@@ -7588,6 +7611,40 @@ mod tests {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div()
         }
+    }
+
+    struct ShadowView;
+
+    impl Render for ShadowView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let ring = BoxShadow {
+                color: black(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(2.),
+                inset: false,
+            };
+            let shadowed = move || div().size(px(20.)).shadow(vec![ring.clone()]);
+            div()
+                .child(shadowed().rounded(px(6.)).bg(white()))
+                .child(shadowed().rounded(px(6.)))
+                .child(shadowed().bg(white().opacity(0.5)))
+                .child(shadowed().bg(white()).opacity(0.5))
+        }
+    }
+
+    #[gpui::test]
+    fn outer_shadows_follow_spread_and_skip_see_through_elements(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ShadowView);
+        let shadows = cx.update(|window, _| {
+            let scale_factor = window.scale_factor();
+            let shadows = &window.rendered_frame.scene.shadows;
+            shadows
+                .iter()
+                .map(|shadow| (shadow.inset, shadow.corner_radii.top_left.0 / scale_factor))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(shadows, vec![(0, 8.), (2, 8.), (2, 0.), (2, 0.)]);
     }
 
     struct OpensWindowOnPaint {
