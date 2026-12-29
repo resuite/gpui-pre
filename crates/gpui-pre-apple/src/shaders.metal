@@ -67,6 +67,7 @@ float radians(float degrees);
 uint4 solid_words(GpuBackground background);
 float4 fill_color(GpuBackground background, float2 position, Bounds_ScaledPixels bounds,
   float4 solid_color, float4 color0, float4 color1);
+float gradient_position(GpuBackground background, float2 position, Bounds_ScaledPixels bounds);
 
 struct GradientColor {
   float4 solid;
@@ -1751,6 +1752,18 @@ float2x2 rotate2d(float angle) {
     return float2x2(c, -s, s, c);
 }
 
+// Position along the gradient line, from 0 to 1. The line is just long enough
+// for its ends to reach the box's corners, as in CSS.
+float gradient_position(GpuBackground background, float2 position, Bounds_ScaledPixels bounds) {
+  // -90 degrees to match the CSS gradient angle.
+  float gradient_angle = background.gradient_angle_or_pattern_height;
+  float radians = (fmod(gradient_angle, 360.0) - 90.0) * (M_PI_F / 180.0);
+  float2 direction = float2(cos(radians), sin(radians));
+  float2 size = float2(bounds.size.width, bounds.size.height);
+  float2 center = float2(bounds.origin.x, bounds.origin.y) + size / 2.;
+  return dot(position - center, direction) / dot(size, abs(direction)) + 0.5;
+}
+
 float4 fill_color(GpuBackground background,
                       float2 position,
                       Bounds_ScaledPixels bounds,
@@ -1762,17 +1775,7 @@ float4 fill_color(GpuBackground background,
       color = solid_color;
       break;
     case 1: {
-      // -90 degrees to match the CSS gradient angle.
-      float gradient_angle = background.gradient_angle_or_pattern_height;
-      float radians = (fmod(gradient_angle, 360.0) - 90.0) * (M_PI_F / 180.0);
-      float2 direction = float2(cos(radians), sin(radians));
-
-      // Position along the gradient line, from 0 to 1.
-      // The line is just long enough for its ends to reach the box's corners, as in CSS.
-      float2 size = float2(bounds.size.width, bounds.size.height);
-      float2 center = float2(bounds.origin.x, bounds.origin.y) + size / 2.;
-      float t = dot(position - center, direction) / dot(size, abs(direction)) + 0.5;
-
+      float t = gradient_position(background, position, bounds);
       float4 mixed = gradient_stops_color(background, t, color0, color1);
       mixed.rgb /= max(mixed.a, 1e-6);
       switch (background.color_space) {
@@ -1831,4 +1834,123 @@ float4 fill_color(GpuBackground background,
   }
 
   return color;
+}
+
+
+// --- masks --- //
+
+struct MaskVertexOutput {
+  uint mask_id [[flat]];
+  float4 position [[position]];
+  float2 local_position;
+  float clip_distance [[clip_distance]][4];
+};
+
+struct MaskFragmentInput {
+  uint mask_id [[flat]];
+  float4 position [[position]];
+  float2 local_position;
+};
+
+struct MaskTransformedVertexOutput {
+  uint mask_id [[flat]];
+  float4 position [[position]];
+  float2 local_position;
+  float clip_distance [[clip_distance]][4];
+  uint2 clip_range [[flat]];
+};
+
+struct MaskTransformedFragmentInput {
+  uint mask_id [[flat]];
+  float4 position [[position]];
+  float2 local_position;
+  uint2 clip_range [[flat]];
+};
+
+vertex MaskVertexOutput mask_vertex(
+    uint unit_vertex_id [[vertex_id]], uint mask_id [[instance_id]],
+    constant float2 *unit_vertices [[buffer(MaskInputIndex_Vertices)]],
+    constant GpuMask *masks [[buffer(MaskInputIndex_Masks)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(MaskInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = unit_vertices[unit_vertex_id];
+  GpuMask mask = masks[mask_id];
+  float4 device_position =
+      to_device_position(unit_vertex, mask.bounds, viewport_size);
+  float4 clip_distance = distance_from_clip_rect(unit_vertex, mask.bounds,
+                                                 mask.content_mask.bounds);
+  float2 local_position =
+      float2(mask.bounds.origin.x, mask.bounds.origin.y) +
+      unit_vertex * float2(mask.bounds.size.width, mask.bounds.size.height);
+  return MaskVertexOutput{
+      mask_id,
+      device_position,
+      local_position,
+      {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
+}
+
+vertex MaskTransformedVertexOutput mask_vertex_transformed(
+    uint unit_vertex_id [[vertex_id]], uint mask_id [[instance_id]],
+    constant float2 *unit_vertices [[buffer(MaskInputIndex_Vertices)]],
+    constant GpuMask *masks [[buffer(MaskInputIndex_Masks)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(MaskInputIndex_ViewportSize)]],
+    constant SpatialState *spatial_states [[buffer(6)]]) {
+  float2 unit_vertex = unit_vertices[unit_vertex_id];
+  GpuMask mask = masks[mask_id];
+  SpatialState spatial = spatial_states[mask.spatial_id - 1];
+  float4 device_position =
+      to_device_position(unit_vertex, mask.bounds, viewport_size);
+  float4 clip_distance = distance_from_clip_rect(unit_vertex, mask.bounds,
+                                                 mask.content_mask.bounds);
+  float2 local_position =
+      float2(mask.bounds.origin.x, mask.bounds.origin.y) +
+      unit_vertex * float2(mask.bounds.size.width, mask.bounds.size.height);
+  device_position =
+      transform_device_position(device_position, spatial.matrix, viewport_size);
+  return MaskTransformedVertexOutput{
+      mask_id,
+      device_position,
+      local_position,
+      {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w},
+      uint2(spatial.clip_start, spatial.clip_count)};
+}
+
+float4 mask_fragment_impl(GpuMask mask, float4 position, float2 local_position,
+                          constant Size_DevicePixels *viewport_size,
+                          texture2d<float> mask_texture) {
+  constexpr sampler mask_sampler(coord::normalized, address::clamp_to_edge,
+                                 mag_filter::linear, min_filter::linear);
+  float2 uv =
+      position.xy / float2(viewport_size->width, viewport_size->height);
+  float4 picture = mask_texture.sample(mask_sampler, uv);
+  // The mask follows the element's own box under transforms. Only alpha counts,
+  // so the stop colors are left out.
+  float t = gradient_position(mask.background, local_position, mask.bounds);
+  float alpha = gradient_stops_color(mask.background, t,
+                                     float4(mask.background.colors[0].color.a),
+                                     float4(mask.background.colors[1].color.a)).a;
+  return picture * alpha;
+}
+
+fragment float4 mask_fragment(
+    MaskFragmentInput input [[stage_in]],
+    constant GpuMask *masks [[buffer(MaskInputIndex_Masks)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(MaskInputIndex_ViewportSize)]],
+    texture2d<float> mask_texture [[texture(MaskInputIndex_MaskTexture)]]) {
+  return mask_fragment_impl(masks[input.mask_id], input.position,
+                            input.local_position, viewport_size, mask_texture);
+}
+
+fragment float4 mask_fragment_transformed(
+    MaskTransformedFragmentInput input [[stage_in]],
+    constant GpuMask *masks [[buffer(MaskInputIndex_Masks)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(MaskInputIndex_ViewportSize)]],
+    texture2d<float> mask_texture [[texture(MaskInputIndex_MaskTexture)]],
+    constant TransformedClip *clips [[buffer(7)]]) {
+  clip_ancestors(input.position.xy, input.clip_range, clips);
+  return mask_fragment_impl(masks[input.mask_id], input.position,
+                            input.local_position, viewport_size, mask_texture);
 }

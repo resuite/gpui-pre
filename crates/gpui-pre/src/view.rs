@@ -293,6 +293,7 @@ struct ViewElementCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
     transform: crate::window::ElementTransform,
+    in_mask: bool,
     text_style: TextStyle,
 }
 
@@ -382,12 +383,14 @@ impl<V: View> Element for ViewElement<V> {
                     global_id.unwrap(),
                     |element_state, window| {
                         let content_mask = window.content_mask();
+                        let in_mask = window.next_frame.scene.in_mask();
                         let text_style = window.text_style();
 
                         if let Some(mut element_state) = element_state
                             && element_state.cache_key.bounds == bounds
                             && element_state.cache_key.content_mask == content_mask
                             && element_state.cache_key.transform == window.element_transform
+                            && element_state.cache_key.in_mask == in_mask
                             && element_state.cache_key.text_style == text_style
                             && !window.dirty_views.contains(&entity_id)
                             && !window.refreshing
@@ -429,6 +432,7 @@ impl<V: View> Element for ViewElement<V> {
                                     bounds,
                                     content_mask,
                                     transform: window.element_transform.clone(),
+                                    in_mask,
                                     text_style,
                                 },
                             },

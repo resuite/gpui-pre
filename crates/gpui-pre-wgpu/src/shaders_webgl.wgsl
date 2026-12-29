@@ -237,6 +237,17 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
     );
 }
 
+fn load_mask(instance_id: u32) -> Mask {
+    var cursor = instance_cursor(instance_id * 28u);
+    return Mask(
+        read_word(&cursor),
+        read_word(&cursor),
+        read_bounds(&cursor),
+        read_bounds(&cursor),
+        read_background(&cursor),
+    );
+}
+
 @group(3) @binding(0) var t_spatial_data: texture_2d<u32>;
 fn spatial_word(index: u32) -> u32 {
     let width = textureDimensions(t_spatial_data).x;

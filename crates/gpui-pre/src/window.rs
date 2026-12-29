@@ -2314,10 +2314,15 @@ impl Window {
     }
 
     /// Monochrome sprites (glyphs and SVG icons) painted in the last
-    /// rendered frame, so downstream renderers can test paint results.
+    /// rendered frame, including those inside mask groups.
     #[cfg(any(test, feature = "test-support"))]
     pub fn rendered_monochrome_sprites(&self) -> Vec<crate::MonochromeSprite> {
-        self.rendered_frame.scene.monochrome_sprites.clone()
+        self.rendered_frame
+            .scene
+            .primitive_lists()
+            .into_iter()
+            .flat_map(|list| list.monochrome_sprites.iter().copied())
+            .collect()
     }
 
     /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
@@ -2666,13 +2671,19 @@ impl Window {
             .render_to_image(&self.rendered_frame.scene)
     }
 
-    /// Returns the quads in the most recently rendered frame's scene, so tests can assert on
-    /// painted output without rasterizing the frame. Quad bounds are in scaled pixels and are
-    /// not clipped; each quad carries the content mask it will be clipped to when drawn. Quads
-    /// whose bounds don't intersect their content mask are culled at paint time and won't appear.
+    /// Returns the quads in the most recently rendered frame's scene, including those inside
+    /// mask groups, so tests can assert on painted output without rasterizing the frame. Quad
+    /// bounds are in scaled pixels and are not clipped; each quad carries the content mask it
+    /// will be clipped to when drawn. Quads whose bounds don't intersect their content mask are
+    /// culled at paint time and won't appear.
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_quads(&self) -> Vec<Quad> {
-        self.rendered_frame.scene.quads.clone()
+        self.rendered_frame
+            .scene
+            .primitive_lists()
+            .into_iter()
+            .flat_map(|list| list.quads.iter().copied())
+            .collect()
     }
 
     /// Set the content size of the window.
@@ -4359,6 +4370,32 @@ impl Window {
         Some((bounds, corner_radii, blur_radius))
     }
 
+    /// Paint everything `f` draws as one picture, then fade it by the alpha of
+    /// `mask` over `bounds`, as CSS `mask-image` does. Pixels outside `bounds`
+    /// and outside the current content mask are not drawn. Nothing drawn inside
+    /// can be ordered apart from the group by later primitives, but the group
+    /// itself sorts with the surrounding scene in paint order.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_mask<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        mask: crate::LinearGradient,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        // A group that can't be seen is still painted into, and dropped when popped:
+        // nothing inside may reach the surrounding scene unmasked.
+        let content_mask = self.snapped_content_mask();
+        let bounds = self.snap_bounds(bounds);
+        self.next_frame
+            .scene
+            .push_mask(bounds, content_mask, mask.background());
+        let result = f(self);
+        self.next_frame.scene.pop_mask();
+        result
+    }
+
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
     /// after the element's background so they layer on top of the fill.
@@ -4796,7 +4833,10 @@ impl Window {
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
         // LCD masks assume a fixed device-pixel orientation. Affine-painted text
         // uses the grayscale atlas to avoid colored fringes while moving/scaling.
+        // A mask group is painted into its own offscreen picture, where LCD
+        // antialiasing would bleed colored fringes onto the mask texture.
         let subpixel_rendering = self.element_transform.matrix == TransformationMatrix::unit()
+            && !self.next_frame.scene.in_mask()
             && self.should_use_subpixel_rendering(font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
@@ -7772,8 +7812,8 @@ mod tests {
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
         Quad, Render, RequestFrameOptions, ScaledPixels, Shadow, ShadowMode,
         StatefulInteractiveElement as _, Styled, TestAppContext, TouchDragEvent, TouchEvent,
-        TouchId, TouchPhase, Window, WindowAppearance, WindowOptions, black, canvas, div, point,
-        px, size, white,
+        TouchId, TouchPhase, Window, WindowAppearance, WindowOptions, black, canvas, div,
+        linear_color_stop, linear_gradient, point, px, size, white,
     };
 
     struct EmptyView;
@@ -7841,6 +7881,35 @@ mod tests {
             || vec![ring().bg(white()).opacity(0.5)],
         ] {
             assert_eq!(modes(cx, elements), [ShadowMode::ClippedDrop]);
+        }
+    }
+
+    #[gpui::test]
+    fn masks_that_show_nothing_hide_the_element_and_its_children(cx: &mut TestAppContext) {
+        fn masked(size: f32, alpha: f32) -> Vec<Div> {
+            let stop = |position| linear_color_stop(black().opacity(alpha), position);
+            vec![
+                div()
+                    .size(px(size))
+                    .mask_image(
+                        linear_gradient(180., stop(0.), stop(1.))
+                            .as_linear_gradient()
+                            .unwrap(),
+                    )
+                    .child(div().flex_none().size(px(20.)).bg(white())),
+            ]
+        }
+        assert_eq!(painted(cx, || masked(20., 1.)), (0, 1));
+        assert_eq!(painted(cx, || masked(20., 0.)), (0, 0));
+        assert_eq!(painted(cx, || masked(0., 1.)), (0, 0));
+
+        /// Quads painted straight into the frame, and mask groups.
+        fn painted(cx: &mut TestAppContext, elements: fn() -> Vec<Div>) -> (usize, usize) {
+            let (_, cx) = cx.add_window_view(|_, _| ShadowView(elements));
+            cx.update(|window, _| {
+                let scene = &window.rendered_frame.scene;
+                (scene.quads.len(), scene.masks.len())
+            })
         }
     }
 

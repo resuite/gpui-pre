@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuBackground, GpuSpecs, Path, Point, PrimitiveBatch,
-    ScaledPixels, Scene, Size, SpatialId, get_gamma_correction_ratios,
+    PrimitiveList, ScaledPixels, Scene, Size, SpatialId, get_gamma_correction_ratios,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -112,6 +112,17 @@ fn gpu_spatial_ref(id: SpatialId, word_base: u32) -> SpatialId {
     }
 }
 
+fn apply_scissor(pass: &mut wgpu::RenderPass<'_>, scissor: Option<Bounds<DevicePixels>>) {
+    if let Some(scissor) = scissor {
+        pass.set_scissor_rect(
+            scissor.origin.x.0 as u32,
+            scissor.origin.y.0 as u32,
+            scissor.size.width.0 as u32,
+            scissor.size.height.0 as u32,
+        );
+    }
+}
+
 fn spatial_data(scene: &Scene) -> Vec<SpatialDataBlock> {
     let state_words = scene.spatial_states.len() as u32 * 8;
     let mut words =
@@ -180,6 +191,16 @@ impl From<&gpui::Quad> for GpuQuad {
             border_widths: value.border_widths,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct GpuMask {
+    spatial_id: SpatialId,
+    pad: u32,
+    bounds: Bounds<ScaledPixels>,
+    content_mask: gpui::ContentMask<ScaledPixels>,
+    background: GpuBackground,
 }
 
 #[derive(Clone, Copy)]
@@ -318,6 +339,7 @@ struct TransformedPathRasterizationVertex {
 // These layouts are shader ABI. Keep the ordinary records at upstream GPUI's
 // original stride; only transformed path vertices are larger.
 const _: [(); 160] = [(); std::mem::size_of::<GpuQuad>()];
+const _: [(); 112] = [(); std::mem::size_of::<GpuMask>()];
 const _: [(); 112] = [(); std::mem::size_of::<GpuShadow>()];
 const _: [(); 104] = [(); std::mem::size_of::<PathRasterizationVertex>()];
 const _: [(); 112] = [(); std::mem::size_of::<TransformedPathRasterizationVertex>()];
@@ -353,6 +375,8 @@ struct WgpuPipelines {
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
     poly_sprites_transformed: wgpu::RenderPipeline,
+    masks: wgpu::RenderPipeline,
+    masks_transformed: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
 }
@@ -415,6 +439,8 @@ struct WgpuResources {
     path_intermediate_view: Option<wgpu::TextureView>,
     path_msaa_texture: Option<wgpu::Texture>,
     path_msaa_view: Option<wgpu::TextureView>,
+    /// One reused offscreen target per mask nesting depth.
+    mask_textures: Vec<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 impl WgpuResources {
@@ -423,6 +449,7 @@ impl WgpuResources {
         self.path_intermediate_view = None;
         self.path_msaa_texture = None;
         self.path_msaa_view = None;
+        self.mask_textures.clear();
     }
 }
 
@@ -801,6 +828,7 @@ impl WgpuRenderer {
             path_intermediate_view: None,
             path_msaa_texture: None,
             path_msaa_view: None,
+            mask_textures: Vec::new(),
         };
 
         Ok(Self {
@@ -1212,19 +1240,6 @@ impl WgpuRenderer {
             &shader_module,
         );
 
-        let paths_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-
         let paths = create_pipeline(
             "paths",
             "vs_path",
@@ -1236,7 +1251,7 @@ impl WgpuRenderer {
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(wgpu::ColorTargetState {
                 format: surface_format,
-                blend: Some(paths_blend),
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             1,
@@ -1362,6 +1377,38 @@ impl WgpuRenderer {
             &shader_module,
         );
 
+        let mask_color_target = wgpu::ColorTargetState {
+            format: surface_format,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let masks = create_pipeline(
+            "masks",
+            "vs_mask",
+            "fs_mask",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            false,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(mask_color_target.clone())],
+            1,
+            &shader_module,
+        );
+        let masks_transformed = create_pipeline(
+            "masks_transformed",
+            "vs_mask_transformed",
+            "fs_mask_transformed",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            true,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(mask_color_target)],
+            1,
+            &shader_module,
+        );
+
         let surfaces = create_pipeline(
             "surfaces",
             "vs_surface",
@@ -1391,21 +1438,24 @@ impl WgpuRenderer {
             subpixel_sprites,
             poly_sprites,
             poly_sprites_transformed,
+            masks,
+            masks_transformed,
             surfaces,
         }
     }
 
-    fn create_path_intermediate(
+    fn create_sampled_render_texture(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+        label: &str,
     ) -> (wgpu::Texture, wgpu::TextureView) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("path_intermediate"),
+            label: Some(label),
             size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -1417,6 +1467,19 @@ impl WgpuRenderer {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         (texture, view)
+    }
+
+    fn ensure_mask_texture(&mut self, depth: usize) -> wgpu::TextureView {
+        let format = self.surface_config.format;
+        let width = self.surface_config.width;
+        let height = self.surface_config.height;
+        let resources = self.resources_mut();
+        while resources.mask_textures.len() <= depth {
+            let (texture, view) =
+                Self::create_sampled_render_texture(&resources.device, format, width, height, "mask_texture");
+            resources.mask_textures.push((texture, view));
+        }
+        resources.mask_textures[depth].1.clone()
     }
 
     fn create_msaa_if_needed(
@@ -1509,7 +1572,7 @@ impl WgpuRenderer {
         let path_sample_count = self.rendering_params.path_sample_count;
         let resources = self.resources_mut();
 
-        let (t, v) = Self::create_path_intermediate(&resources.device, format, width, height);
+        let (t, v) = Self::create_sampled_render_texture(&resources.device, format, width, height, "path_intermediate");
         resources.path_intermediate_texture = Some(t);
         resources.path_intermediate_view = Some(v);
 
@@ -1741,21 +1804,6 @@ impl WgpuRenderer {
             let word_base = binding.first_instance * 4;
             (Some(binding), word_base)
         };
-        let instance_bindings = self
-            .write_instances(scene, &mut instance_offset, spatial_word_base)
-            .with_context(|| {
-                format!(
-                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                )
-            })?;
-
         let mut encoder =
             self.resources()
                 .device
@@ -1763,71 +1811,235 @@ impl WgpuRenderer {
                     label: Some("main_encoder"),
                 });
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
+        self.record_list(
+            scene,
+            scene,
+            spatial.as_ref(),
+            spatial_word_base,
+            &mut instance_offset,
+            &mut encoder,
+            frame_view,
+            0,
+            None,
+        )?;
 
-            for batch in scene.batches() {
-                match batch {
-                    PrimitiveBatch::Quads(range) => {
-                        let transformed = !scene.quads[range.start].spatial_id.is_identity();
-                        self.draw_instances(
-                            &instance_bindings.quads,
-                            if transformed {
-                                &self.resources().pipelines.quads_transformed
-                            } else {
-                                &self.resources().pipelines.quads
-                            },
-                            if transformed { spatial.as_ref() } else { None },
-                            instance_range(range),
-                            &mut pass,
-                        )
+        self.resources()
+            .queue
+            .submit(std::iter::once(encoder.finish()));
+        Ok(())
+    }
+
+    /// Draws a list, and before each of its masks the list inside that mask, into
+    /// the offscreen picture for its `depth`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_list(
+        &mut self,
+        scene: &Scene,
+        list: &PrimitiveList,
+        spatial: Option<&InstanceBinding>,
+        spatial_word_base: u32,
+        instance_offset: &mut u64,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        depth: usize,
+        scissor: Option<Bounds<DevicePixels>>,
+    ) -> Result<()> {
+        let instance_bindings = self
+            .write_instances(list, instance_offset, spatial_word_base)
+            .with_context(|| {
+                format!(
+                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
+                    list.paths.len(),
+                    list.shadows.len(),
+                    list.quads.len(),
+                    list.underlines.len(),
+                    list.monochrome_sprites.len(),
+                    list.subpixel_sprites.len(),
+                    list.polychrome_sprites.len(),
+                )
+            })?;
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("main_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        apply_scissor(&mut pass, scissor);
+
+        for batch in list.batches() {
+            match batch {
+                PrimitiveBatch::Quads(range) => {
+                    let transformed = !list.quads[range.start].spatial_id.is_identity();
+                    self.draw_instances(
+                        &instance_bindings.quads,
+                        if transformed {
+                            &self.resources().pipelines.quads_transformed
+                        } else {
+                            &self.resources().pipelines.quads
+                        },
+                        if transformed { spatial } else { None },
+                        instance_range(range),
+                        &mut pass,
+                    )
+                }
+                PrimitiveBatch::Shadows(range) => {
+                    let transformed = !list.shadows[range.start].spatial_id.is_identity();
+                    self.draw_instances(
+                        &instance_bindings.shadows,
+                        if transformed {
+                            &self.resources().pipelines.shadows_transformed
+                        } else {
+                            &self.resources().pipelines.shadows
+                        },
+                        if transformed { spatial } else { None },
+                        instance_range(range),
+                        &mut pass,
+                    )
+                }
+                PrimitiveBatch::Paths(range) => {
+                    let paths = &list.paths[range];
+                    if paths.is_empty() {
+                        continue;
                     }
-                    PrimitiveBatch::Shadows(range) => {
-                        let transformed = !scene.shadows[range.start].spatial_id.is_identity();
-                        self.draw_instances(
-                            &instance_bindings.shadows,
-                            if transformed {
-                                &self.resources().pipelines.shadows_transformed
-                            } else {
-                                &self.resources().pipelines.shadows
+
+                    drop(pass);
+                    let rasterized = self.draw_paths_to_intermediate(
+                        encoder,
+                        paths,
+                        instance_offset,
+                        spatial,
+                        spatial_word_base,
+                    )?;
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("main_pass_continued"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
                             },
-                            if transformed { spatial.as_ref() } else { None },
-                            instance_range(range),
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    apply_scissor(&mut pass, scissor);
+                    if rasterized {
+                        self.draw_paths_from_intermediate(
+                            scene,
+                            paths,
+                            instance_offset,
                             &mut pass,
-                        )
+                        )?;
                     }
-                    PrimitiveBatch::Paths(range) => {
-                        let paths = &scene.paths[range];
-                        if paths.is_empty() {
+                }
+                PrimitiveBatch::Underlines(range) => {
+                    let transformed = !list.underlines[range.start].spatial_id.is_identity();
+                    self.draw_instances(
+                        &instance_bindings.underlines,
+                        if transformed {
+                            &self.resources().pipelines.underlines_transformed
+                        } else {
+                            &self.resources().pipelines.underlines
+                        },
+                        if transformed { spatial } else { None },
+                        instance_range(range),
+                        &mut pass,
+                    )
+                }
+                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                    let transformed = !list.monochrome_sprites[range.start]
+                        .spatial_id
+                        .is_identity();
+                    self.draw_sprites(
+                        &instance_bindings.monochrome_sprites,
+                        texture_id,
+                        if transformed {
+                            &self.resources().pipelines.mono_sprites_transformed
+                        } else {
+                            &self.resources().pipelines.mono_sprites
+                        },
+                        if transformed { spatial } else { None },
+                        instance_range(range),
+                        &mut pass,
+                    );
+                }
+                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                    let resources = self.resources();
+                    self.draw_sprites(
+                        &instance_bindings.subpixel_sprites,
+                        texture_id,
+                        resources
+                            .pipelines
+                            .subpixel_sprites
+                            .as_ref()
+                            .unwrap_or(&resources.pipelines.mono_sprites),
+                        None,
+                        instance_range(range),
+                        &mut pass,
+                    );
+                }
+                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                    let transformed = !list.polychrome_sprites[range.start]
+                        .spatial_id
+                        .is_identity();
+                    self.draw_sprites(
+                        &instance_bindings.polychrome_sprites,
+                        texture_id,
+                        if transformed {
+                            &self.resources().pipelines.poly_sprites_transformed
+                        } else {
+                            &self.resources().pipelines.poly_sprites
+                        },
+                        if transformed { spatial } else { None },
+                        instance_range(range),
+                        &mut pass,
+                    );
+                }
+                PrimitiveBatch::Masks(range) => {
+                    let viewport = Size {
+                        width: DevicePixels(self.surface_config.width as i32),
+                        height: DevicePixels(self.surface_config.height as i32),
+                    };
+                    for group in &list.masks[range] {
+                        let Some(group_scissor) = group.meta.scissor_bounds(
+                            scene.spatial_matrix(group.meta.spatial_id),
+                            viewport,
+                        ) else {
+                            continue;
+                        };
+                        let child_scissor =
+                            scissor.map_or(group_scissor, |outer| outer.intersect(&group_scissor));
+                        if child_scissor.is_empty() {
                             continue;
                         }
-
                         drop(pass);
-                        let rasterized = self.draw_paths_to_intermediate(
-                            &mut encoder,
-                            paths,
-                            &mut instance_offset,
-                            spatial.as_ref(),
+                        let mask_view = self.ensure_mask_texture(depth);
+                        self.record_list(
+                            scene,
+                            &group.primitives,
+                            spatial,
                             spatial_word_base,
+                            instance_offset,
+                            encoder,
+                            &mask_view,
+                            depth + 1,
+                            Some(child_scissor),
                         )?;
-
                         pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("main_pass_continued"),
+                            label: Some("mask_composite_pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: frame_view,
+                                view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
                                     load: wgpu::LoadOp::Load,
@@ -1838,95 +2050,58 @@ impl WgpuRenderer {
                             depth_stencil_attachment: None,
                             ..Default::default()
                         });
-
-                        if rasterized {
-                            self.draw_paths_from_intermediate(
-                                scene,
-                                paths,
-                                &mut instance_offset,
-                                &mut pass,
-                            )?;
-                        }
-                    }
-                    PrimitiveBatch::Underlines(range) => {
-                        let transformed = !scene.underlines[range.start].spatial_id.is_identity();
-                        self.draw_instances(
-                            &instance_bindings.underlines,
-                            if transformed {
-                                &self.resources().pipelines.underlines_transformed
-                            } else {
-                                &self.resources().pipelines.underlines
-                            },
-                            if transformed { spatial.as_ref() } else { None },
-                            instance_range(range),
-                            &mut pass,
-                        )
-                    }
-                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                        let transformed = !scene.monochrome_sprites[range.start]
-                            .spatial_id
-                            .is_identity();
-                        self.draw_sprites(
-                            &instance_bindings.monochrome_sprites,
-                            texture_id,
-                            if transformed {
-                                &self.resources().pipelines.mono_sprites_transformed
-                            } else {
-                                &self.resources().pipelines.mono_sprites
-                            },
-                            if transformed { spatial.as_ref() } else { None },
-                            instance_range(range),
-                            &mut pass,
-                        );
-                    }
-                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                        apply_scissor(&mut pass, scissor);
+                        let transformed = !group.meta.spatial_id.is_identity();
+                        let record = GpuMask {
+                            spatial_id: gpu_spatial_ref(group.meta.spatial_id, spatial_word_base),
+                            pad: 0,
+                            bounds: group.meta.bounds,
+                            content_mask: group.meta.content_mask,
+                            background: GpuBackground::from(&group.meta.background),
+                        };
+                        let mask_binding = self.write_instance_binding(
+                            "masks_bind_group",
+                            instance_offset,
+                            &[record],
+                        )?;
+                        let texture_binding =
+                            self.create_texture_bind_group("mask_texture_bind_group", &mask_view);
                         let resources = self.resources();
-                        self.draw_sprites(
-                            &instance_bindings.subpixel_sprites,
-                            texture_id,
-                            resources
-                                .pipelines
-                                .subpixel_sprites
-                                .as_ref()
-                                .unwrap_or(&resources.pipelines.mono_sprites),
-                            None,
-                            instance_range(range),
-                            &mut pass,
+                        pass.set_pipeline(if transformed {
+                            &resources.pipelines.masks_transformed
+                        } else {
+                            &resources.pipelines.masks
+                        });
+                        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                        pass.set_bind_group(1, &mask_binding.bind_group, &[]);
+                        pass.set_bind_group(2, &texture_binding, &[]);
+                        if transformed {
+                            pass.set_bind_group(
+                                3,
+                                &spatial
+                                    .expect("transformed mask requires spatial data")
+                                    .bind_group,
+                                &[],
+                            );
+                        }
+                        pass.draw(
+                            0..4,
+                            mask_binding.first_instance..mask_binding.first_instance + 1,
                         );
                     }
-                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                        let transformed = !scene.polychrome_sprites[range.start]
-                            .spatial_id
-                            .is_identity();
-                        self.draw_sprites(
-                            &instance_bindings.polychrome_sprites,
-                            texture_id,
-                            if transformed {
-                                &self.resources().pipelines.poly_sprites_transformed
-                            } else {
-                                &self.resources().pipelines.poly_sprites
-                            },
-                            if transformed { spatial.as_ref() } else { None },
-                            instance_range(range),
-                            &mut pass,
-                        );
-                    }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
                 }
+                // Surfaces are macOS-only for video playback and are not
+                // implemented by the WGPU renderer.
+                PrimitiveBatch::Surfaces(_surfaces) => {}
             }
         }
-
-        self.resources()
-            .queue
-            .submit(std::iter::once(encoder.finish()));
+        drop(pass);
         Ok(())
     }
 
     fn write_instances(
         &mut self,
-        scene: &Scene,
+        list: &PrimitiveList,
         instance_offset: &mut u64,
         spatial_word_base: u32,
     ) -> Result<InstanceBindings> {
@@ -1934,7 +2109,7 @@ impl WgpuRenderer {
             quads: self.write_instance_iter(
                 "quads_bind_group",
                 instance_offset,
-                scene.quads.iter().map(|value| {
+                list.quads.iter().map(|value| {
                     let mut gpu = GpuQuad::from(value);
                     gpu.spatial_id = gpu_spatial_ref(value.spatial_id, spatial_word_base);
                     gpu
@@ -1943,7 +2118,7 @@ impl WgpuRenderer {
             shadows: self.write_instance_iter(
                 "shadows_bind_group",
                 instance_offset,
-                scene.shadows.iter().map(|value| {
+                list.shadows.iter().map(|value| {
                     let mut gpu = GpuShadow::from(value);
                     gpu.spatial_id = gpu_spatial_ref(value.spatial_id, spatial_word_base);
                     gpu
@@ -1952,7 +2127,7 @@ impl WgpuRenderer {
             underlines: self.write_instance_iter(
                 "underlines_bind_group",
                 instance_offset,
-                scene.underlines.iter().map(|value| {
+                list.underlines.iter().map(|value| {
                     let mut gpu = GpuUnderline::from(value);
                     gpu.spatial_id = gpu_spatial_ref(value.spatial_id, spatial_word_base);
                     gpu
@@ -1961,7 +2136,7 @@ impl WgpuRenderer {
             monochrome_sprites: self.write_instance_iter(
                 "monochrome_sprites_bind_group",
                 instance_offset,
-                scene.monochrome_sprites.iter().map(|value| {
+                list.monochrome_sprites.iter().map(|value| {
                     let mut gpu = GpuMonochromeSprite::from(value);
                     gpu.spatial_id = gpu_spatial_ref(value.spatial_id, spatial_word_base);
                     gpu
@@ -1970,7 +2145,7 @@ impl WgpuRenderer {
             subpixel_sprites: self.write_instance_iter(
                 "subpixel_sprites_bind_group",
                 instance_offset,
-                scene
+                list
                     .subpixel_sprites
                     .iter()
                     .map(|value| GpuSubpixelSprite {
@@ -1986,7 +2161,7 @@ impl WgpuRenderer {
             polychrome_sprites: self.write_instance_iter(
                 "polychrome_sprites_bind_group",
                 instance_offset,
-                scene.polychrome_sprites.iter().map(|value| {
+                list.polychrome_sprites.iter().map(|value| {
                     let mut gpu = GpuPolychromeSprite::from(value);
                     gpu.spatial_id = gpu_spatial_ref(value.spatial_id, spatial_word_base);
                     gpu
@@ -2767,6 +2942,119 @@ mod tests {
             SUBPIXEL_SHADERS,
             naga::valid::Capabilities::DUAL_SOURCE_BLENDING,
         );
+    }
+
+    /// WebGPU only allows implicit-derivative samples in uniform control flow.
+    /// Keep every plain `textureSample` in a fragment entry point's straight-line
+    /// prefix, before any branch, return, or discard, and never in a helper.
+    ///
+    /// Naga's validator does not enforce this rule, so the shader cannot be
+    /// checked by `validate_wgsl` alone.
+    #[test]
+    fn implicit_texture_samples_have_uniform_control_flow() {
+        for (name, raw) in [
+            ("shaders.wgsl", include_str!("shaders.wgsl")),
+            ("shaders_storage.wgsl", include_str!("shaders_storage.wgsl")),
+            ("shaders_webgl.wgsl", include_str!("shaders_webgl.wgsl")),
+            ("shaders_subpixel.wgsl", include_str!("shaders_subpixel.wgsl")),
+        ] {
+            let source = strip_wgsl_comments(raw);
+            let source = source.as_str();
+            let mut index = 0;
+            while let Some(offset) = source[index..].find("fn ") {
+                let fn_start = index + offset;
+                let name_end = source[fn_start + 3..]
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .map_or(source.len(), |end| fn_start + 3 + end);
+                let function_name = &source[fn_start + 3..name_end];
+                let Some(body_open_offset) = source[name_end..].find('{') else {
+                    break;
+                };
+                let body_start = name_end + body_open_offset;
+                let mut depth = 0i32;
+                let mut body_end = body_start;
+                for (i, ch) in source[body_start..].char_indices() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                body_end = body_start + i + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let body = &source[body_start..body_end];
+                let header = &source[..fn_start];
+                let last_symbol = header.trim_end();
+                let is_fragment = last_symbol.ends_with("@fragment");
+                let mut search = 0;
+                while let Some(call_offset) = body[search..].find("textureSample(") {
+                    let call = search + call_offset;
+                    let before = &body[..call];
+                    let control_flow = ["if ", "if(", "return", "discard", "switch", "loop", "for ", "for(", "while"]
+                        .iter()
+                        .find(|keyword| before.contains(*keyword));
+                    assert!(
+                        is_fragment,
+                        "{name}: {function_name} calls textureSample outside a fragment entry point"
+                    );
+                    assert!(
+                        control_flow.is_none(),
+                        "{name}: {function_name} calls implicit textureSample after {:?}",
+                        control_flow
+                    );
+                    search = call + "textureSample(".len();
+                }
+                index = body_end;
+            }
+        }
+    }
+
+    fn strip_wgsl_comments(source: &str) -> String {
+        let mut output = String::with_capacity(source.len());
+        let mut chars = source.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '/' {
+                output.push(ch);
+                continue;
+            }
+            match chars.peek() {
+                Some('/') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\n' {
+                            output.push('\n');
+                            break;
+                        }
+                    }
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut depth = 1;
+                    while depth > 0 {
+                        match chars.next() {
+                            Some('/') if chars.peek() == Some(&'*') => {
+                                chars.next();
+                                depth += 1;
+                            }
+                            Some('*') if chars.peek() == Some(&'/') => {
+                                chars.next();
+                                depth -= 1;
+                            }
+                            Some('\n') => output.push('\n'),
+                            Some(_) => {}
+                            None => break,
+                        }
+                    }
+                    output.push(' ');
+                }
+                _ => output.push(ch),
+            }
+        }
+        output
     }
 
     fn validate_wgsl(source: &str, capabilities: naga::valid::Capabilities) {

@@ -8,7 +8,7 @@ use cocoa::{
 };
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, GpuBackground, PaintSurface, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, Size, SpatialId, point, size,
+    PrimitiveBatch, PrimitiveList, ScaledPixels, Scene, Size, SpatialId, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -133,6 +133,8 @@ pub struct MetalRenderer {
     polychrome_sprites_transformed_pipeline_state: metal::RenderPipelineState,
     surfaces_pipeline_state: metal::RenderPipelineState,
     surfaces_transformed_pipeline_state: metal::RenderPipelineState,
+    masks_pipeline_state: metal::RenderPipelineState,
+    masks_transformed_pipeline_state: metal::RenderPipelineState,
     unit_vertices: metal::Buffer,
     #[allow(clippy::arc_with_non_send_sync)]
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -141,6 +143,8 @@ pub struct MetalRenderer {
     path_intermediate_texture: Option<metal::Texture>,
     path_intermediate_msaa_texture: Option<metal::Texture>,
     path_sample_count: u32,
+    /// One reused offscreen target per mask nesting depth.
+    mask_textures: Vec<metal::Texture>,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -289,6 +293,30 @@ impl From<&gpui::PolychromeSprite> for GpuPolychromeSprite {
     }
 }
 
+/// One mask group composite: a quad that samples the group's offscreen picture
+/// and multiplies it by the mask gradient's alpha.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct GpuMask {
+    pub spatial_id: SpatialId,
+    pub pad: u32,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub background: GpuBackground,
+}
+
+impl From<&gpui::MaskMeta> for GpuMask {
+    fn from(value: &gpui::MaskMeta) -> Self {
+        Self {
+            spatial_id: value.spatial_id,
+            pad: 0,
+            bounds: value.bounds,
+            content_mask: value.content_mask,
+            background: GpuBackground::from(&value.background),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct PathRasterizationVertex {
@@ -314,6 +342,7 @@ const _: [(); 112] = [(); mem::size_of::<TransformedPathRasterizationVertex>()];
 const _: [(); 64] = [(); mem::size_of::<GpuUnderline>()];
 const _: [(); 112] = [(); mem::size_of::<GpuMonochromeSprite>()];
 const _: [(); 96] = [(); mem::size_of::<GpuPolychromeSprite>()];
+const _: [(); 112] = [(); mem::size_of::<GpuMask>()];
 
 impl MetalRenderer {
     /// Creates a new MetalRenderer with a CAMetalLayer for window-based rendering.
@@ -444,7 +473,7 @@ impl MetalRenderer {
                 MTLPixelFormat::BGRA8Unorm,
                 PATH_SAMPLE_COUNT,
             );
-        let path_sprites_pipeline_state = build_path_sprite_pipeline_state(
+        let path_sprites_pipeline_state = build_premultiplied_pipeline_state(
             &device,
             &library,
             "path_sprites",
@@ -549,6 +578,23 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
         );
 
+        let masks_pipeline_state = build_premultiplied_pipeline_state(
+            &device,
+            &library,
+            "masks",
+            "mask_vertex",
+            "mask_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        );
+        let masks_transformed_pipeline_state = build_premultiplied_pipeline_state(
+            &device,
+            &library,
+            "masks_transformed",
+            "mask_vertex_transformed",
+            "mask_fragment_transformed",
+            MTLPixelFormat::BGRA8Unorm,
+        );
+
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
         let core_video_texture_cache =
@@ -577,6 +623,8 @@ impl MetalRenderer {
             polychrome_sprites_transformed_pipeline_state,
             surfaces_pipeline_state,
             surfaces_transformed_pipeline_state,
+            masks_pipeline_state,
+            masks_transformed_pipeline_state,
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -584,6 +632,7 @@ impl MetalRenderer {
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
             path_sample_count: PATH_SAMPLE_COUNT,
+            mask_textures: Vec::new(),
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
         }
@@ -624,10 +673,27 @@ impl MetalRenderer {
                 ];
             }
         }
-        self.update_path_intermediate_textures(size);
+        self.update_intermediate_textures(size);
     }
 
-    fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
+    fn ensure_mask_texture(&mut self, depth: usize, size: Size<DevicePixels>) -> metal::Texture {
+        while self.mask_textures.len() <= depth {
+            let descriptor = metal::TextureDescriptor::new();
+            descriptor.set_width(size.width.0 as u64);
+            descriptor.set_height(size.height.0 as u64);
+            descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+            descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+            descriptor.set_usage(
+                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
+            );
+            self.mask_textures
+                .push(self.device.new_texture(&descriptor));
+        }
+        self.mask_textures[depth].clone()
+    }
+
+    fn update_intermediate_textures(&mut self, size: Size<DevicePixels>) {
+        self.mask_textures.clear();
         // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
         // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
         // https://github.com/zed-industries/zed/issues/36229
@@ -730,25 +796,8 @@ impl MetalRenderer {
             &self.instance_buffer_pool,
             self.is_unified_memory,
         );
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
-            format!(
-                "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
-                scene.paths.len(),
-                scene.shadows.len(),
-                scene.quads.len(),
-                scene.underlines.len(),
-                scene.monochrome_sprites.len(),
-                scene.polychrome_sprites.len(),
-                scene.surfaces.len(),
-            )
-        })?;
-        let command_buffer = self.draw_primitives_to_texture(
-            scene,
-            &instance_bindings,
-            &mut writer,
-            texture,
-            viewport_size,
-        )?;
+        let command_buffer =
+            self.draw_primitives_to_texture(scene, &mut writer, texture, viewport_size)?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let instance_buffer = Cell::new(Some(writer.finish()));
@@ -808,7 +857,7 @@ impl MetalRenderer {
         }
 
         // Update path intermediate textures for this size
-        self.update_path_intermediate_textures(size);
+        self.update_intermediate_textures(size);
 
         // Create an offscreen texture as render target
         let texture_descriptor = metal::TextureDescriptor::new();
@@ -851,7 +900,7 @@ impl MetalRenderer {
             anyhow::bail!("Invalid size for render_scene: {:?}", size);
         }
 
-        self.update_path_intermediate_textures(size);
+        self.update_intermediate_textures(size);
 
         let needs_new_target = self.headless_render_target.as_ref().is_none_or(|texture| {
             texture.width() != size.width.0 as u64 || texture.height() != size.height.0 as u64
@@ -880,85 +929,87 @@ impl MetalRenderer {
         Ok(())
     }
 
-    fn draw_primitives_to_texture(
+    /// Draws a list, and before each of its masks the list inside that mask, into
+    /// the offscreen picture for its `depth`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_list(
         &mut self,
+        command_buffer: &metal::CommandBufferRef,
         scene: &Scene,
-        instance_bindings: &InstanceBindings,
+        list: &PrimitiveList,
         writer: &mut InstanceBufferWriter,
-        texture: &metal::TextureRef,
+        target: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
-    ) -> Result<metal::CommandBuffer> {
-        let command_queue = self.command_queue.clone();
-        let command_buffer = command_queue.new_command_buffer();
-        let alpha = if self.opaque { 1. } else { 0. };
-
+        spatial: Option<&(InstanceBinding, InstanceBinding)>,
+        depth: usize,
+        clear_color: metal::MTLClearColor,
+        scissor: Option<Bounds<DevicePixels>>,
+    ) -> Result<()> {
+        let instance_bindings = write_instances(list, writer).with_context(|| {
+            format!(
+                "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
+                list.paths.len(),
+                list.shadows.len(),
+                list.quads.len(),
+                list.underlines.len(),
+                list.monochrome_sprites.len(),
+                list.polychrome_sprites.len(),
+                list.surfaces.len(),
+            )
+        })?;
         let mut command_encoder = new_command_encoder_for_texture(
             command_buffer,
-            texture,
+            target,
             viewport_size,
-            Some(metal::MTLClearColor::new(0., 0., 0., alpha)),
+            Some(clear_color),
         );
-
-        let spatial = if scene.spatial_states.is_empty() {
-            None
-        } else {
-            let states = writer.write(&scene.spatial_states)?;
-            let fallback_clip = [gpui::TransformedClip::default()];
-            let clips = writer.write(if scene.transform_clips.is_empty() {
-                &fallback_clip
-            } else {
-                &scene.transform_clips
-            })?;
-            Some((states, clips))
-        };
-        for batch in scene.batches() {
+        apply_scissor(command_encoder, scissor);
+        for batch in list.batches() {
             let transformed = match &batch {
                 PrimitiveBatch::Shadows(range) => {
-                    !scene.shadows[range.start].spatial_id.is_identity()
+                    !list.shadows[range.start].spatial_id.is_identity()
                 }
-                PrimitiveBatch::Quads(range) => !scene.quads[range.start].spatial_id.is_identity(),
-                PrimitiveBatch::Paths(range) => !scene.paths[range.start].spatial_id.is_identity(),
+                PrimitiveBatch::Quads(range) => !list.quads[range.start].spatial_id.is_identity(),
+                PrimitiveBatch::Paths(range) => !list.paths[range.start].spatial_id.is_identity(),
                 PrimitiveBatch::Underlines(range) => {
-                    !scene.underlines[range.start].spatial_id.is_identity()
+                    !list.underlines[range.start].spatial_id.is_identity()
                 }
-                PrimitiveBatch::MonochromeSprites { range, .. } => !scene.monochrome_sprites
+                PrimitiveBatch::MonochromeSprites { range, .. } => !list.monochrome_sprites
                     [range.start]
                     .spatial_id
                     .is_identity(),
-                PrimitiveBatch::PolychromeSprites { range, .. } => !scene.polychrome_sprites
+                PrimitiveBatch::PolychromeSprites { range, .. } => !list.polychrome_sprites
                     [range.start]
                     .spatial_id
                     .is_identity(),
                 PrimitiveBatch::Surfaces(range) => {
-                    !scene.surfaces[range.start].spatial_id.is_identity()
+                    !list.surfaces[range.start].spatial_id.is_identity()
                 }
-                PrimitiveBatch::SubpixelSprites { .. } => false,
+                PrimitiveBatch::SubpixelSprites { .. } | PrimitiveBatch::Masks(_) => false,
             };
             if transformed {
                 bind_spatial_buffers(
                     command_encoder,
-                    spatial
-                        .as_ref()
-                        .expect("transformed batch requires spatial data"),
+                    spatial.expect("transformed batch requires spatial data"),
                 );
             }
             match batch {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(
                     range,
                     transformed,
-                    instance_bindings,
+                    &instance_bindings,
                     viewport_size,
                     command_encoder,
                 ),
                 PrimitiveBatch::Quads(range) => self.draw_quads(
                     range,
                     transformed,
-                    instance_bindings,
+                    &instance_bindings,
                     viewport_size,
                     command_encoder,
                 ),
                 PrimitiveBatch::Paths(range) => {
-                    let paths = &scene.paths[range];
+                    let paths = &list.paths[range];
                     command_encoder.end_encoding();
 
                     let did_draw = self.draw_paths_to_intermediate(
@@ -966,15 +1017,16 @@ impl MetalRenderer {
                         writer,
                         viewport_size,
                         command_buffer,
-                        spatial.as_ref(),
+                        spatial,
                     )?;
 
                     command_encoder = new_command_encoder_for_texture(
                         command_buffer,
-                        texture,
+                        target,
                         viewport_size,
                         None,
                     );
+                    apply_scissor(command_encoder, scissor);
 
                     if did_draw {
                         if let Err(error) = self.draw_paths_from_intermediate(
@@ -992,7 +1044,7 @@ impl MetalRenderer {
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(
                     range,
                     transformed,
-                    instance_bindings,
+                    &instance_bindings,
                     viewport_size,
                     command_encoder,
                 ),
@@ -1001,7 +1053,7 @@ impl MetalRenderer {
                         texture_id,
                         range,
                         transformed,
-                        instance_bindings,
+                        &instance_bindings,
                         viewport_size,
                         command_encoder,
                     ),
@@ -1010,24 +1062,154 @@ impl MetalRenderer {
                         texture_id,
                         range,
                         transformed,
-                        instance_bindings,
+                        &instance_bindings,
                         viewport_size,
                         command_encoder,
                     ),
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(
-                    &scene.surfaces[range.clone()],
+                    &list.surfaces[range.clone()],
                     range.start,
                     transformed,
-                    instance_bindings,
+                    &instance_bindings,
                     viewport_size,
                     command_encoder,
                 ),
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+                PrimitiveBatch::Masks(range) => {
+                    for group in &list.masks[range] {
+                        let Some(group_scissor) = group
+                            .meta
+                            .scissor_bounds(scene.spatial_matrix(group.meta.spatial_id), viewport_size)
+                        else {
+                            continue;
+                        };
+                        let child_scissor = scissor
+                            .map_or(group_scissor, |outer| outer.intersect(&group_scissor));
+                        if child_scissor.is_empty() {
+                            continue;
+                        }
+                        command_encoder.end_encoding();
+                        let picture = self.ensure_mask_texture(depth, viewport_size);
+                        self.encode_list(
+                            command_buffer,
+                            scene,
+                            &group.primitives,
+                            writer,
+                            &picture,
+                            viewport_size,
+                            spatial,
+                            depth + 1,
+                            metal::MTLClearColor::new(0., 0., 0., 0.),
+                            Some(child_scissor),
+                        )?;
+                        // Written before the encoder opens, which has to be closed on an error.
+                        let mask = writer.write(&[GpuMask::from(&group.meta)])?;
+                        command_encoder = new_command_encoder_for_texture(
+                            command_buffer,
+                            target,
+                            viewport_size,
+                            None,
+                        );
+                        apply_scissor(command_encoder, scissor);
+                        let transformed = !group.meta.spatial_id.is_identity();
+                        if transformed {
+                            bind_spatial_buffers(
+                                command_encoder,
+                                spatial.expect("transformed mask requires spatial data"),
+                            );
+                        }
+                        self.draw_mask(
+                            &mask,
+                            transformed,
+                            &picture,
+                            viewport_size,
+                            command_encoder,
+                        );
+                    }
+                }
             }
         }
 
         command_encoder.end_encoding();
+        Ok(())
+    }
 
+    fn draw_mask(
+        &self,
+        mask: &InstanceBinding,
+        transformed: bool,
+        picture: &metal::TextureRef,
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &metal::RenderCommandEncoderRef,
+    ) {
+        command_encoder.set_render_pipeline_state(if transformed {
+            &self.masks_transformed_pipeline_state
+        } else {
+            &self.masks_pipeline_state
+        });
+        command_encoder.set_vertex_buffer(
+            MaskInputIndex::Vertices as u64,
+            Some(&self.unit_vertices),
+            0,
+        );
+        command_encoder.set_vertex_buffer(
+            MaskInputIndex::Masks as u64,
+            Some(&mask.buffer),
+            mask.offset as u64,
+        );
+        command_encoder.set_vertex_bytes(
+            MaskInputIndex::ViewportSize as u64,
+            mem::size_of_val(&viewport_size) as u64,
+            &viewport_size as *const Size<DevicePixels> as *const _,
+        );
+        command_encoder.set_fragment_buffer(
+            MaskInputIndex::Masks as u64,
+            Some(&mask.buffer),
+            mask.offset as u64,
+        );
+        command_encoder.set_fragment_bytes(
+            MaskInputIndex::ViewportSize as u64,
+            mem::size_of_val(&viewport_size) as u64,
+            &viewport_size as *const Size<DevicePixels> as *const _,
+        );
+        command_encoder.set_fragment_texture(MaskInputIndex::MaskTexture as u64, Some(picture));
+        command_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
+    }
+
+    fn draw_primitives_to_texture(
+        &mut self,
+        scene: &Scene,
+        writer: &mut InstanceBufferWriter,
+        texture: &metal::TextureRef,
+        viewport_size: Size<DevicePixels>,
+    ) -> Result<metal::CommandBuffer> {
+        let command_queue = self.command_queue.clone();
+        let command_buffer = command_queue.new_command_buffer();
+        let alpha = if self.opaque { 1. } else { 0. };
+        let spatial = if scene.spatial_states.is_empty() {
+            None
+        } else {
+            let states = writer.write(&scene.spatial_states)?;
+            let fallback_clip = [gpui::TransformedClip::default()];
+            let clips = writer.write(if scene.transform_clips.is_empty() {
+                &fallback_clip
+            } else {
+                &scene.transform_clips
+            })?;
+            Some((states, clips))
+        };
+        self.encode_list(
+            command_buffer,
+            scene,
+            scene,
+            writer,
+            texture,
+            viewport_size,
+            spatial.as_ref(),
+            0,
+            metal::MTLClearColor::new(0., 0., 0., alpha),
+            None,
+        )?;
         Ok(command_buffer.to_owned())
     }
 
@@ -1562,6 +1744,20 @@ impl MetalRenderer {
     }
 }
 
+fn apply_scissor(
+    encoder: &metal::RenderCommandEncoderRef,
+    scissor: Option<Bounds<DevicePixels>>,
+) {
+    if let Some(scissor) = scissor {
+        encoder.set_scissor_rect(metal::MTLScissorRect {
+            x: scissor.origin.x.0 as u64,
+            y: scissor.origin.y.0 as u64,
+            width: scissor.size.width.0 as u64,
+            height: scissor.size.height.0 as u64,
+        });
+    }
+}
+
 fn new_command_encoder_for_texture<'a>(
     command_buffer: &'a metal::CommandBufferRef,
     texture: &'a metal::TextureRef,
@@ -1651,14 +1847,14 @@ fn build_pipeline_state(
     color_attachment.set_source_rgb_blend_factor(metal::MTLBlendFactor::SourceAlpha);
     color_attachment.set_source_alpha_blend_factor(metal::MTLBlendFactor::One);
     color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::One);
+    color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
 
     device
         .new_render_pipeline_state(&descriptor)
         .expect("could not create render pipeline state")
 }
 
-fn build_path_sprite_pipeline_state(
+fn build_premultiplied_pipeline_state(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,
     label: &str,
@@ -1682,10 +1878,11 @@ fn build_path_sprite_pipeline_state(
     color_attachment.set_blending_enabled(true);
     color_attachment.set_rgb_blend_operation(metal::MTLBlendOperation::Add);
     color_attachment.set_alpha_blend_operation(metal::MTLBlendOperation::Add);
+    // Premultiplied colors blend with One / OneMinusSourceAlpha.
     color_attachment.set_source_rgb_blend_factor(metal::MTLBlendFactor::One);
     color_attachment.set_source_alpha_blend_factor(metal::MTLBlendFactor::One);
     color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::One);
+    color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
 
     device
         .new_render_pipeline_state(&descriptor)
@@ -1755,24 +1952,24 @@ struct InstanceBindings {
     surfaces: InstanceBinding,
 }
 
-fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
+fn write_instances(list: &PrimitiveList, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
     Ok(InstanceBindings {
-        quads: writer.write_iter(scene.quads.iter().map(GpuQuad::from))?,
-        shadows: writer.write_iter(scene.shadows.iter().map(GpuShadow::from))?,
-        underlines: writer.write_iter(scene.underlines.iter().map(GpuUnderline::from))?,
+        quads: writer.write_iter(list.quads.iter().map(GpuQuad::from))?,
+        shadows: writer.write_iter(list.shadows.iter().map(GpuShadow::from))?,
+        underlines: writer.write_iter(list.underlines.iter().map(GpuUnderline::from))?,
         monochrome_sprites: writer.write_iter(
-            scene
+            list
                 .monochrome_sprites
                 .iter()
                 .map(GpuMonochromeSprite::from),
         )?,
         polychrome_sprites: writer.write_iter(
-            scene
+            list
                 .polychrome_sprites
                 .iter()
                 .map(GpuPolychromeSprite::from),
         )?,
-        surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
+        surfaces: writer.write_iter(list.surfaces.iter().map(|surface| SurfaceBounds {
             spatial_id: surface.spatial_id,
             bounds: surface.bounds,
             content_mask: surface.content_mask,
@@ -1961,6 +2158,14 @@ enum SurfaceInputIndex {
 }
 
 #[repr(C)]
+enum MaskInputIndex {
+    Vertices = 0,
+    Masks = 1,
+    ViewportSize = 2,
+    MaskTexture = 3,
+}
+
+#[repr(C)]
 enum PathRasterizationInputIndex {
     Vertices = 0,
     ViewportSize = 1,
@@ -2010,5 +2215,246 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod mask_tests {
+    use super::*;
+    use gpui::{
+        AnyElement, App, Bounds, Context, Element, ElementId, GlobalElementId, HeadlessAppContext,
+        InspectorElementId, IntoElement, LayoutId, NoopTextSystem, Pixels, Render,
+        TransformationMatrix, Window, canvas, div, linear_color_stop, linear_gradient,
+        linear_gradient_stops, point, prelude::*, px, size,
+    };
+    use image::RgbaImage;
+
+    struct Rotated {
+        inner: AnyElement,
+        degrees: f32,
+    }
+
+    impl IntoElement for Rotated {
+        type Element = Self;
+        fn into_element(self) -> Self::Element {
+            self
+        }
+    }
+
+    impl Element for Rotated {
+        type RequestLayoutState = ();
+        type PrepaintState = TransformationMatrix;
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, ()) {
+            (self.inner.request_layout(window, cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            _: &mut (),
+            window: &mut Window,
+            cx: &mut App,
+        ) -> TransformationMatrix {
+            let angle = self.degrees.to_radians();
+            let center = bounds.center();
+            let center_x: f32 = center.x.into();
+            let center_y: f32 = center.y.into();
+            let (sin, cos) = angle.sin_cos();
+            let matrix = TransformationMatrix {
+                rotation_scale: [[cos, -sin], [sin, cos]],
+                translation: [
+                    center_x - (cos * center_x - sin * center_y),
+                    center_y - (sin * center_x + cos * center_y),
+                ],
+            };
+            window.with_element_transform(matrix, |window| self.inner.prepaint(window, cx));
+            matrix
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            matrix: &mut TransformationMatrix,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            window.with_element_transform(*matrix, |window| self.inner.paint(window, cx));
+        }
+    }
+
+    struct MaskView;
+
+    impl Render for MaskView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let opaque_mask = linear_gradient(
+                180.0,
+                linear_color_stop(gpui::black(), 0.0),
+                linear_color_stop(gpui::black(), 1.0),
+            )
+            .as_linear_gradient()
+            .unwrap();
+            let fade = |angle| {
+                linear_gradient_stops(
+                    angle,
+                    &[
+                        linear_color_stop(gpui::transparent_black(), 0.0),
+                        linear_color_stop(gpui::black(), 1.0),
+                    ],
+                )
+                .as_linear_gradient()
+                .unwrap()
+            };
+            let path = canvas(
+                |_, _, _| (),
+                |bounds, _, window, _| {
+                    let (cx, cy) = (
+                        bounds.origin.x + bounds.size.width / 2.0,
+                        bounds.origin.y + bounds.size.height / 2.0,
+                    );
+                    let mut path = gpui::Path::new(point(cx, bounds.origin.y));
+                    path.line_to(point(bounds.origin.x + bounds.size.width, cy));
+                    path.line_to(point(cx, bounds.origin.y + bounds.size.height));
+                    path.line_to(point(bounds.origin.x, cy));
+                    path.line_to(point(cx, bounds.origin.y));
+                    window.paint_path(path, gpui::rgb(0x00c853));
+                },
+            )
+            .size_full();
+
+            div()
+                .size_full()
+                .relative()
+                .bg(gpui::rgb(0x000000))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(4.0))
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .bg(gpui::rgb(0xff0000))
+                        .mask_image(fade(180.0)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(40.0))
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .bg(gpui::rgb(0x0000ff))
+                        .mask_image(fade(180.0))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(0.0))
+                                .left(px(0.0))
+                                .w(px(32.0))
+                                .h(px(32.0))
+                                .bg(gpui::rgb(0x0000ff))
+                                .mask_image(opaque_mask),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(80.0))
+                        .w(px(60.0))
+                        .h(px(60.0))
+                        .child(Rotated {
+                            degrees: 45.0,
+                            inner: div()
+                                .absolute()
+                                .top(px(15.0))
+                                .left(px(15.0))
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .bg(gpui::rgb(0xffff00))
+                                .mask_image(fade(180.0))
+                                .into_any_element(),
+                        }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(140.0))
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .mask_image(fade(180.0))
+                        .child(path),
+                )
+        }
+    }
+
+    fn channel(image: &RgbaImage, x: f32, y: f32, channel: usize) -> u8 {
+        let scale = image.width() as f32 / 180.0;
+        image
+            .get_pixel((x * scale) as u32, (y * scale) as u32)
+            .0[channel]
+    }
+
+    #[test]
+    fn masks_render_fades_nested_layers_rotations_and_paths() {
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(NoopTextSystem),
+            Arc::new(()),
+            || Some(Box::new(MetalHeadlessRenderer::new()) as Box<dyn gpui::PlatformHeadlessRenderer>),
+        );
+        let handle = cx
+            .open_window(size(px(180.0), px(70.0)), |_, cx| cx.new(|_| MaskView))
+            .expect("open window");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .expect("draw");
+        let image = cx.capture_screenshot(handle.into()).expect("render");
+
+        // A vertical fade is transparent at the top and opaque at the bottom.
+        assert!(channel(&image, 20.0, 6.0, 0) < 30, "fade top stays background");
+        assert!(channel(&image, 20.0, 34.0, 0) > 220, "fade bottom shows red");
+        // The nested mask still shows its opaque end.
+        assert!(channel(&image, 56.0, 34.0, 2) > 220, "nested mask shows blue");
+        // Rotating the element rotates its mask with it: the local top stays clear,
+        // the local bottom shows yellow, and the wrapper's corner stays background.
+        assert!(
+            channel(&image, 119.0, 25.0, 1) < 60,
+            "rotated mask top stays clear"
+        );
+        assert!(
+            channel(&image, 102.0, 43.0, 1) > 200,
+            "rotated mask bottom shows yellow"
+        );
+        assert!(channel(&image, 82.0, 6.0, 0) < 30, "rotated corner stays background");
+        // A painted path fades with its mask too.
+        assert!(
+            channel(&image, 156.0, 7.0, 1) < 30,
+            "masked path top stays clear"
+        );
+        assert!(
+            channel(&image, 156.0, 34.0, 1) > 150,
+            "masked path bottom shows green"
+        );
     }
 }

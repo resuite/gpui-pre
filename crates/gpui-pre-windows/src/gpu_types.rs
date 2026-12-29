@@ -149,6 +149,29 @@ impl From<&gpui::PolychromeSprite> for GpuPolychromeSprite {
     }
 }
 
+/// One mask group composite record. The shaders match this layout.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct GpuMask {
+    pub spatial_id: u32,
+    pub pad: u32,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub background: GpuBackground,
+}
+
+impl From<&gpui::MaskGroup> for GpuMask {
+    fn from(group: &gpui::MaskGroup) -> Self {
+        Self {
+            spatial_id: group.meta.spatial_id.0,
+            pad: 0,
+            bounds: group.meta.bounds,
+            content_mask: group.meta.content_mask,
+            background: GpuBackground::from(&group.meta.background),
+        }
+    }
+}
+
 /// One vertex of a path, already in screen space.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -213,3 +236,4 @@ const _: [(); 96] = [(); std::mem::size_of::<GpuPolychromeSprite>()];
 const _: [(); 104] = [(); std::mem::size_of::<PathRasterizationSprite>()];
 const _: [(); 32] = [(); std::mem::size_of::<GpuSpatialState>()];
 const _: [(); 40] = [(); std::mem::size_of::<GpuTransformedClip>()];
+const _: [(); 112] = [(); std::mem::size_of::<GpuMask>()];

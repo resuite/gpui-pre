@@ -471,6 +471,17 @@ float2x2 rotate2d(float angle) {
     return float2x2(c, -s, s, c);
 }
 
+// Position along the gradient line, from 0 to 1. The line is just long enough
+// for its ends to reach the box's corners, as in CSS.
+float gradient_position(Background background, float2 position, Bounds bounds) {
+    // -90 degrees to match the CSS gradient angle.
+    float gradient_angle = background.gradient_angle_or_pattern_height;
+    float radians = (fmod(gradient_angle, 360.0) - 90.0) * (M_PI_F / 180.0);
+    float2 direction = float2(cos(radians), sin(radians));
+    float2 center = bounds.origin + bounds.size * 0.5;
+    return dot(position - center, direction) / dot(bounds.size, abs(direction)) + 0.5;
+}
+
 float4 gradient_color(Background background,
                       float2 position,
                       Bounds bounds,
@@ -482,16 +493,7 @@ float4 gradient_color(Background background,
             color = solid_color;
             break;
         case 1: {
-            // -90 degrees to match the CSS gradient angle.
-            float gradient_angle = background.gradient_angle_or_pattern_height;
-            float radians = (fmod(gradient_angle, 360.0) - 90.0) * (M_PI_F / 180.0);
-            float2 direction = float2(cos(radians), sin(radians));
-
-            // Position along the gradient line, from 0 to 1.
-            // The line is just long enough for its ends to reach the box's corners, as in CSS.
-            float2 center = bounds.origin + bounds.size * 0.5;
-            float t = dot(position - center, direction) / dot(bounds.size, abs(direction)) + 0.5;
-
+            float t = gradient_position(background, position, bounds);
             float4 mixed = gradient_stops_color(background, t, color0, color1);
             mixed.rgb /= max(mixed.a, 1e-6);
             switch (background.color_space) {
@@ -1722,4 +1724,101 @@ float4 polychrome_sprite_transformed_fragment(PolychromeSpriteTransformedFragmen
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
     float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
     return polychrome_shade_impl(sprite, input.local_position, sample);
+}
+
+/*
+**
+**                              Mask groups
+**
+** A mask group is composited by sampling its offscreen picture and multiplying
+** by the mask gradient's alpha. The picture is premultiplied.
+*/
+
+struct Mask {
+    uint spatial_id;
+    uint pad;
+    Bounds bounds;
+    Bounds content_mask;
+    Background background;
+};
+
+StructuredBuffer<Mask> masks : register(t1);
+
+float4 mask_fragment_impl(Mask mask, float4 position, float2 local_position) {
+    float2 uv = position.xy / global_viewport_size;
+    float4 picture = t_sprite.Sample(s_sprite, uv);
+    // The mask follows the element's own box under transforms. Only alpha counts,
+    // so the stop colors are left out.
+    float t = gradient_position(mask.background, local_position, mask.bounds);
+    float4 color0 = mask.background.colors[0].color.a;
+    float4 color1 = mask.background.colors[1].color.a;
+    return picture * gradient_stops_color(mask.background, t, color0, color1).a;
+}
+
+struct MaskVertexOutput {
+    float4 position : SV_Position;
+    float4 clip_distance : SV_ClipDistance;
+    float2 local_position : TEXCOORD0;
+    nointerpolation uint mask_id : TEXCOORD1;
+};
+
+struct MaskFragmentInput {
+    float4 position : SV_Position;
+    float4 clip_distance : SV_ClipDistance;
+    float2 local_position : TEXCOORD0;
+    nointerpolation uint mask_id : TEXCOORD1;
+};
+
+MaskVertexOutput mask_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint mask_id = batch_start_index + instance_id;
+    Mask mask = masks[mask_id];
+    MaskVertexOutput output;
+    output.position = to_device_position(unit_vertex, mask.bounds);
+    output.clip_distance = distance_from_clip_rect(unit_vertex, mask.bounds, mask.content_mask);
+    output.local_position = mask.bounds.origin + unit_vertex * mask.bounds.size;
+    output.mask_id = mask_id;
+    return output;
+}
+
+float4 mask_fragment(MaskFragmentInput input): SV_Target {
+    return mask_fragment_impl(masks[input.mask_id], input.position, input.local_position);
+}
+
+struct MaskTransformedVertexOutput {
+    float4 position : SV_Position;
+    float4 clip_distance : SV_ClipDistance;
+    float2 local_position : TEXCOORD0;
+    nointerpolation uint mask_id : TEXCOORD1;
+    nointerpolation uint2 clip_range : TEXCOORD2;
+};
+
+struct MaskTransformedFragmentInput {
+    float4 position : SV_Position;
+    float4 clip_distance : SV_ClipDistance;
+    float2 local_position : TEXCOORD0;
+    nointerpolation uint mask_id : TEXCOORD1;
+    nointerpolation uint2 clip_range : TEXCOORD2;
+};
+
+MaskTransformedVertexOutput mask_transformed_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint mask_id = batch_start_index + instance_id;
+    Mask mask = masks[mask_id];
+    SpatialState spatial = spatial_states[mask.spatial_id - 1u];
+    MaskTransformedVertexOutput output;
+    output.position = transform_device_position(
+        to_device_position(unit_vertex, mask.bounds), spatial);
+    output.clip_distance = distance_from_clip_rect(unit_vertex, mask.bounds, mask.content_mask);
+    output.local_position = mask.bounds.origin + unit_vertex * mask.bounds.size;
+    output.mask_id = mask_id;
+    output.clip_range = uint2(spatial.clip_start, spatial.clip_count);
+    return output;
+}
+
+float4 mask_transformed_fragment(MaskTransformedFragmentInput input): SV_Target {
+    if (!inside_ancestor_clips(input.position.xy, input.clip_range.x, input.clip_range.y)) {
+        discard;
+    }
+    return mask_fragment_impl(masks[input.mask_id], input.position, input.local_position);
 }

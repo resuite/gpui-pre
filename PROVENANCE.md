@@ -51,6 +51,24 @@ not square match CSS too.
 A stop position equal to another makes a hard edge rather than dividing by zero, with the later
 stop winning at that exact position.
 
+The mask patch adds CSS `mask-image` with linear gradients. `Style::mask_image` and
+`Styled::mask_image` take a linear gradient whose alpha fades the element and everything inside it
+as one picture. `Scene` keeps each mask group as its own primitive list with its own ordering tree
+and layer stack, so primitives outside a group cannot sort in between; the group itself is one
+primitive of the surrounding scene, with bounds, content mask, gradient, spatial id and order, and
+groups nest. `Scene::paint_operations` stays one flat list with start and end markers, so `replay`
+of cached ranges re-maps group spatial state and replays primitives in their recorded order
+without changing scenes that have no masks. Empty or fully clipped groups are dropped. Deferred draws painted after
+the main tree are outside any group, like the browser's top layer, and text inside a group falls
+back from LCD antialiasing to grayscale. With a 2D transform the group is drawn once and the
+gradient is evaluated in the element's own border-box coordinates. The Metal, WGSL (storage and
+WebGL) and HLSL renderers draw a group into a reused offscreen texture per nesting depth (created
+on first use and released on resize or device loss), then composite one premultiplied quad that
+samples that texture and multiplies by the gradient's alpha. Existing pipelines now accumulate the
+alpha channel with `OneMinusSourceAlpha` so offscreen pictures are correctly premultiplied; on
+opaque windows RGB output is unchanged. Mask records add a 112-byte GPU record, while scenes
+without masks keep the existing record sizes and fast paths.
+
 The outline patch adds `outline_width`, `outline_color`, and `outline_offset` to `Style` and
 the `Styled` trait, following CSS `outline`, `outline-color`, and `outline-offset`.
 `Window::paint_outline` paints a ring that takes no layout space, measured from the element's

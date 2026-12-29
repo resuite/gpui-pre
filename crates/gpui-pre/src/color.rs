@@ -952,7 +952,27 @@ impl LinearColorStop {
     }
 }
 
+/// A [`Background`] holding a linear gradient, as masks require.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LinearGradient(Background);
+
+impl LinearGradient {
+    pub(crate) fn background(self) -> Background {
+        self.0
+    }
+
+    /// The gradient's color stops, in order.
+    pub fn stops(&self) -> &[LinearColorStop] {
+        self.0.stops()
+    }
+}
+
 impl Background {
+    /// Returns this background as a linear gradient, or `None` for any other kind.
+    pub fn as_linear_gradient(&self) -> Option<LinearGradient> {
+        (self.tag == BackgroundTag::LinearGradient).then_some(LinearGradient(*self))
+    }
+
     /// Returns the solid color if this is a solid background, None otherwise.
     pub fn as_solid(&self) -> Option<Hsla> {
         if self.tag == BackgroundTag::Solid {

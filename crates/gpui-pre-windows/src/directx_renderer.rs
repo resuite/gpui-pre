@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -21,7 +21,7 @@ use windows::{
 
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
 use crate::gpu_types::{
-    GpuMonochromeSprite, GpuPolychromeSprite, GpuQuad, GpuShadow, GpuSpatialState,
+    GpuMask, GpuMonochromeSprite, GpuPolychromeSprite, GpuQuad, GpuShadow, GpuSpatialState,
     GpuTransformedClip, GpuUnderline, PathRasterizationSprite,
 };
 use crate::*;
@@ -84,6 +84,13 @@ struct DirectXResources {
     path_intermediate_msaa_texture: ID3D11Texture2D,
     path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
 
+    // One reused offscreen target per mask nesting depth: (texture, render target, shader view)
+    mask_textures: Vec<(
+        ID3D11Texture2D,
+        ID3D11RenderTargetView,
+        ID3D11ShaderResourceView,
+    )>,
+
     // Cached viewport
     viewport: D3D11_VIEWPORT,
 }
@@ -97,6 +104,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<GpuMonochromeSprite>,
     subpixel_sprites: PipelineState<GpuMonochromeSprite>,
     poly_sprites: PipelineState<GpuPolychromeSprite>,
+    mask_pipeline: PipelineState<GpuMask>,
 }
 
 /// Uploaded sparse transform state. Identity primitives (`spatial_id == 0`)
@@ -392,71 +400,233 @@ impl DirectXRenderer {
             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
             _ => [0.0f32; 4],
         })?;
-        self.upload_scene_buffers(scene)?;
+        let upload_lists = scene.primitive_lists();
+        self.upload_scene_buffers(scene, &upload_lists)?;
 
+        let render_target_view = self
+            .resources
+            .as_ref()
+            .context("resources missing")?
+            .render_target_view
+            .clone()
+            .context("render target view missing")?;
+        let lists = index_render_lists(&**scene, &mut ListOffsets::default());
+        let viewport = Bounds {
+            origin: point(DevicePixels(0), DevicePixels(0)),
+            size: size(
+                DevicePixels(self.width as i32),
+                DevicePixels(self.height as i32),
+            ),
+        };
+        self.render_list(scene, &lists, &render_target_view, 0, viewport)?;
+        Ok(())
+    }
+
+    fn render_list(
+        &mut self,
+        scene: &Scene,
+        entry: &RenderList<'_>,
+        target_rtv: &ID3D11RenderTargetView,
+        depth: usize,
+        scissor: Bounds<DevicePixels>,
+    ) -> Result<()> {
+        let list = entry.list;
+        let offsets = entry.offsets;
         let annotation = self
             .devices
             .as_ref()
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
-        for batch in scene.batches() {
+        for batch in list.batches() {
             let _annotation = annotation
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
             match batch {
                 PrimitiveBatch::Shadows(range) => {
-                    let transformed = !scene.shadows[range.start].spatial_id.is_identity();
-                    self.draw_shadows(range.start, range.len(), transformed)
+                    let transformed = !list.shadows[range.start].spatial_id.is_identity();
+                    self.draw_shadows(offsets.shadows + range.start, range.len(), transformed)
                 }
                 PrimitiveBatch::Quads(range) => {
-                    let transformed = !scene.quads[range.start].spatial_id.is_identity();
-                    self.draw_quads(range.start, range.len(), transformed)
+                    let transformed = !list.quads[range.start].spatial_id.is_identity();
+                    self.draw_quads(offsets.quads + range.start, range.len(), transformed)
                 }
                 PrimitiveBatch::Paths(range) => {
-                    let paths = &scene.paths[range];
-                    self.draw_paths_to_intermediate(scene, paths)?;
+                    let paths = &list.paths[range];
+                    self.draw_paths_to_intermediate(scene, paths, target_rtv)?;
                     self.draw_paths_from_intermediate(scene, paths)
                 }
                 PrimitiveBatch::Underlines(range) => {
-                    let transformed = !scene.underlines[range.start].spatial_id.is_identity();
-                    self.draw_underlines(range.start, range.len(), transformed)
+                    let transformed = !list.underlines[range.start].spatial_id.is_identity();
+                    self.draw_underlines(
+                        offsets.underlines + range.start,
+                        range.len(),
+                        transformed,
+                    )
                 }
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    let transformed = !scene.monochrome_sprites[range.start]
+                    let transformed = !list.monochrome_sprites[range.start]
                         .spatial_id
                         .is_identity();
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len(), transformed)
+                    self.draw_monochrome_sprites(
+                        texture_id,
+                        offsets.monochrome_sprites + range.start,
+                        range.len(),
+                        transformed,
+                    )
                 }
                 PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    let transformed = !scene.subpixel_sprites[range.start]
+                    let transformed = !list.subpixel_sprites[range.start]
                         .spatial_id
                         .is_identity();
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len(), transformed)
+                    self.draw_subpixel_sprites(
+                        texture_id,
+                        offsets.subpixel_sprites + range.start,
+                        range.len(),
+                        transformed,
+                    )
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    let transformed = !scene.polychrome_sprites[range.start]
+                    let transformed = !list.polychrome_sprites[range.start]
                         .spatial_id
                         .is_identity();
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len(), transformed)
+                    self.draw_polychrome_sprites(
+                        texture_id,
+                        offsets.polychrome_sprites + range.start,
+                        range.len(),
+                        transformed,
+                    )
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&list.surfaces[range]),
+                PrimitiveBatch::Masks(range) => {
+                    let viewport = Size {
+                        width: DevicePixels(self.width as i32),
+                        height: DevicePixels(self.height as i32),
+                    };
+                    for (index, (group, child)) in list.masks[range.clone()]
+                        .iter()
+                        .zip(&entry.children[range.clone()])
+                        .enumerate()
+                    {
+                        let Some(group_scissor) = group.meta.scissor_bounds(
+                            scene.spatial_matrix(group.meta.spatial_id),
+                            viewport,
+                        ) else {
+                            continue;
+                        };
+                        let child_scissor = scissor.intersect(&group_scissor);
+                        if child_scissor.is_empty() {
+                            continue;
+                        }
+                        let (mask_rtv, mask_srv) = {
+                            let devices = self.devices.as_ref().context("devices missing")?;
+                            self.resources
+                                .as_mut()
+                                .context("resources missing")?
+                                .ensure_mask_texture(
+                                    &devices.device,
+                                    self.width,
+                                    self.height,
+                                    depth,
+                                )?
+                        };
+                        {
+                            let devices = self.devices.as_ref().context("devices missing")?;
+                            let rect = RECT {
+                                left: child_scissor.origin.x.0,
+                                top: child_scissor.origin.y.0,
+                                right: child_scissor.origin.x.0 + child_scissor.size.width.0,
+                                bottom: child_scissor.origin.y.0 + child_scissor.size.height.0,
+                            };
+                            unsafe {
+                                let context1 = devices
+                                    .device_context
+                                    .cast::<ID3D11DeviceContext1>()?;
+                                let view: ID3D11View = mask_rtv.cast()?;
+                                context1.ClearView(&view, &[0.0; 4], Some(&[rect]));
+                                let target = Some(mask_rtv.clone());
+                                devices.device_context.OMSetRenderTargets(
+                                    Some(slice::from_ref(&target)),
+                                    None,
+                                );
+                            }
+                        }
+                        self.render_list(scene, child, &mask_rtv, depth + 1, child_scissor)?;
+                        {
+                            let devices = self.devices.as_ref().context("devices missing")?;
+                            unsafe {
+                                let target = Some(target_rtv.clone());
+                                devices.device_context.OMSetRenderTargets(
+                                    Some(slice::from_ref(&target)),
+                                    None,
+                                );
+                            }
+                        }
+                        let mask_index = (offsets.masks + range.start + index) as u32;
+                        let transformed = !group.meta.spatial_id.is_identity();
+                        self.draw_mask(mask_index, &mask_srv, transformed)?;
+                    }
+                    Ok(())
+                }
             }
             .with_context(|| {
                 format!(
                     "scene too large:\
                     {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                    scene.surfaces.len(),
+                    list.paths.len(),
+                    list.shadows.len(),
+                    list.quads.len(),
+                    list.underlines.len(),
+                    list.monochrome_sprites.len(),
+                    list.subpixel_sprites.len(),
+                    list.polychrome_sprites.len(),
+                    list.surfaces.len(),
                 )
             })?;
         }
         Ok(())
+    }
+
+    fn draw_mask(
+        &mut self,
+        mask_index: u32,
+        mask_srv: &ID3D11ShaderResourceView,
+        transformed: bool,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let batch_params = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        let sampler = slice::from_ref(&self.globals.sampler);
+        let mask_resource = Some(mask_srv.clone());
+        let texture = slice::from_ref(&mask_resource);
+        if transformed {
+            let Some((states, clips)) = self.spatial_views() else {
+                anyhow::bail!("transformed mask without uploaded spatial state");
+            };
+            self.pipelines
+                .mask_pipeline
+                .draw_range_with_texture_transformed(
+                    &devices.device_context,
+                    texture,
+                    batch_params,
+                    sampler,
+                    states,
+                    clips,
+                    mask_index,
+                    1,
+                )
+        } else {
+            self.pipelines.mask_pipeline.draw_range_with_texture(
+                &devices.device_context,
+                texture,
+                batch_params,
+                sampler,
+                mask_index,
+                1,
+            )
+        }
     }
 
     /// Render `scene` to an offscreen CPU image **without presenting** so
@@ -581,13 +751,21 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
+    fn upload_scene_buffers(
+        &mut self,
+        scene: &Scene,
+        lists: &[&gpui::PrimitiveList],
+    ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
         // GPU records replace the CPU-only draw order with the spatial id,
         // keeping the upstream instance strides the HLSL structs expect.
-        if !scene.shadows.is_empty() {
-            let shadows: Vec<GpuShadow> = scene.shadows.iter().map(GpuShadow::from).collect();
+        let shadows: Vec<GpuShadow> = lists
+            .iter()
+            .flat_map(|list| list.shadows.iter())
+            .map(GpuShadow::from)
+            .collect();
+        if !shadows.is_empty() {
             self.pipelines.shadow_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
@@ -595,8 +773,12 @@ impl DirectXRenderer {
             )?;
         }
 
-        if !scene.quads.is_empty() {
-            let quads: Vec<GpuQuad> = scene.quads.iter().map(GpuQuad::from).collect();
+        let quads: Vec<GpuQuad> = lists
+            .iter()
+            .flat_map(|list| list.quads.iter())
+            .map(GpuQuad::from)
+            .collect();
+        if !quads.is_empty() {
             self.pipelines.quad_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
@@ -604,9 +786,12 @@ impl DirectXRenderer {
             )?;
         }
 
-        if !scene.underlines.is_empty() {
-            let underlines: Vec<GpuUnderline> =
-                scene.underlines.iter().map(GpuUnderline::from).collect();
+        let underlines: Vec<GpuUnderline> = lists
+            .iter()
+            .flat_map(|list| list.underlines.iter())
+            .map(GpuUnderline::from)
+            .collect();
+        if !underlines.is_empty() {
             self.pipelines.underline_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
@@ -614,12 +799,12 @@ impl DirectXRenderer {
             )?;
         }
 
-        if !scene.monochrome_sprites.is_empty() {
-            let sprites: Vec<GpuMonochromeSprite> = scene
-                .monochrome_sprites
-                .iter()
-                .map(GpuMonochromeSprite::from)
-                .collect();
+        let sprites: Vec<GpuMonochromeSprite> = lists
+            .iter()
+            .flat_map(|list| list.monochrome_sprites.iter())
+            .map(GpuMonochromeSprite::from)
+            .collect();
+        if !sprites.is_empty() {
             self.pipelines.mono_sprites.update_buffer(
                 &devices.device,
                 &devices.device_context,
@@ -627,37 +812,50 @@ impl DirectXRenderer {
             )?;
         }
 
-        if !scene.subpixel_sprites.is_empty() {
-            let sprites: Vec<GpuMonochromeSprite> = scene
-                .subpixel_sprites
-                .iter()
-                .map(|sprite| GpuMonochromeSprite {
-                    spatial_id: sprite.spatial_id.0,
-                    pad: sprite.pad,
-                    bounds: sprite.bounds,
-                    content_mask: sprite.content_mask,
-                    color: sprite.color,
-                    tile: sprite.tile,
-                    transformation: sprite.transformation,
-                })
-                .collect();
+        let subpixel: Vec<GpuMonochromeSprite> = lists
+            .iter()
+            .flat_map(|list| list.subpixel_sprites.iter())
+            .map(|sprite| GpuMonochromeSprite {
+                spatial_id: sprite.spatial_id.0,
+                pad: sprite.pad,
+                bounds: sprite.bounds,
+                content_mask: sprite.content_mask,
+                color: sprite.color,
+                tile: sprite.tile,
+                transformation: sprite.transformation,
+            })
+            .collect();
+        if !subpixel.is_empty() {
             self.pipelines.subpixel_sprites.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                &sprites,
+                &subpixel,
             )?;
         }
 
-        if !scene.polychrome_sprites.is_empty() {
-            let sprites: Vec<GpuPolychromeSprite> = scene
-                .polychrome_sprites
-                .iter()
-                .map(GpuPolychromeSprite::from)
-                .collect();
+        let poly: Vec<GpuPolychromeSprite> = lists
+            .iter()
+            .flat_map(|list| list.polychrome_sprites.iter())
+            .map(GpuPolychromeSprite::from)
+            .collect();
+        if !poly.is_empty() {
             self.pipelines.poly_sprites.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                &sprites,
+                &poly,
+            )?;
+        }
+
+        let masks: Vec<GpuMask> = lists
+            .iter()
+            .flat_map(|list| list.masks.iter())
+            .map(GpuMask::from)
+            .collect();
+        if !masks.is_empty() {
+            self.pipelines.mask_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &masks,
             )?;
         }
 
@@ -816,6 +1014,7 @@ impl DirectXRenderer {
         &mut self,
         scene: &Scene,
         paths: &[Path<ScaledPixels>],
+        target_rtv: &ID3D11RenderTargetView,
     ) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
@@ -888,10 +1087,11 @@ impl DirectXRenderer {
                 0,
                 RENDER_TARGET_FORMAT,
             );
-            // Restore main render target
+            // Restore the render target that was active before path rasterization.
+            let target = Some(target_rtv.clone());
             devices
                 .device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+                .OMSetRenderTargets(Some(slice::from_ref(&target)), None);
         }
 
         Ok(())
@@ -1237,8 +1437,48 @@ impl DirectXResources {
             path_intermediate_msaa_texture,
             path_intermediate_msaa_view,
             path_intermediate_srv,
+            mask_textures: Vec::new(),
             viewport,
         })
+    }
+
+    fn ensure_mask_texture(
+        &mut self,
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        depth: usize,
+    ) -> Result<(ID3D11RenderTargetView, ID3D11ShaderResourceView)> {
+        while self.mask_textures.len() <= depth {
+            let texture = unsafe {
+                let mut output = None;
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: RENDER_TARGET_FORMAT,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                device.CreateTexture2D(&desc, None, Some(&mut output))?;
+                output.unwrap()
+            };
+            let mut render_target = None;
+            unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut render_target))? };
+            let mut shader_view = None;
+            unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut shader_view))? };
+            self.mask_textures
+                .push((texture, render_target.unwrap(), shader_view.unwrap()));
+        }
+        let (_, render_target, shader_view) = &self.mask_textures[depth];
+        Ok((render_target.clone(), shader_view.clone()))
     }
 
     #[inline]
@@ -1263,9 +1503,51 @@ impl DirectXResources {
         self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
         self.path_intermediate_msaa_view = path_intermediate_msaa_view;
         self.path_intermediate_srv = path_intermediate_srv;
+        self.mask_textures.clear();
         self.viewport = viewport;
         Ok(())
     }
+}
+
+struct RenderList<'a> {
+    list: &'a gpui::PrimitiveList,
+    offsets: ListOffsets,
+    children: Vec<RenderList<'a>>,
+}
+
+fn index_render_lists<'a>(
+    list: &'a gpui::PrimitiveList,
+    totals: &mut ListOffsets,
+) -> RenderList<'a> {
+    let offsets = *totals;
+    totals.shadows += list.shadows.len();
+    totals.quads += list.quads.len();
+    totals.underlines += list.underlines.len();
+    totals.monochrome_sprites += list.monochrome_sprites.len();
+    totals.subpixel_sprites += list.subpixel_sprites.len();
+    totals.polychrome_sprites += list.polychrome_sprites.len();
+    totals.masks += list.masks.len();
+    let children = list
+        .masks
+        .iter()
+        .map(|group| index_render_lists(&group.primitives, totals))
+        .collect();
+    RenderList {
+        list,
+        offsets,
+        children,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ListOffsets {
+    shadows: usize,
+    quads: usize,
+    underlines: usize,
+    monochrome_sprites: usize,
+    subpixel_sprites: usize,
+    polychrome_sprites: usize,
+    masks: usize,
 }
 
 impl DirectXRenderPipelines {
@@ -1291,14 +1573,14 @@ impl DirectXRenderPipelines {
             "path_rasterization_pipeline",
             ShaderModule::PathRasterization,
             32,
-            create_blend_state_for_path_rasterization(device)?,
+            create_premultiplied_blend_state(device)?,
         )?;
         let path_sprite_pipeline = PipelineState::new(
             device,
             "path_sprite_pipeline",
             ShaderModule::PathSprite,
             4,
-            create_blend_state_for_path_sprite(device)?,
+            create_premultiplied_blend_state(device)?,
         )?;
         let underline_pipeline = PipelineState::new_with_transformed(
             device,
@@ -1337,6 +1619,15 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
 
+        let mask_pipeline = PipelineState::new_with_transformed(
+            device,
+            "mask_pipeline",
+            ShaderModule::Mask,
+            Some(ShaderModule::MaskTransformed),
+            4,
+            create_premultiplied_blend_state(device)?,
+        )?;
+
         Ok(Self {
             shadow_pipeline,
             quad_pipeline,
@@ -1346,6 +1637,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            mask_pipeline,
         })
     }
 }
@@ -1940,7 +2232,7 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;
@@ -1971,9 +2263,7 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
 }
 
 #[inline]
-fn create_blend_state_for_path_rasterization(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    // If the feature level is set to greater than D3D_FEATURE_LEVEL_9_3, the display
-    // device performs the blend in linear space, which is ideal.
+fn create_premultiplied_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
@@ -1990,27 +2280,6 @@ fn create_blend_state_for_path_rasterization(device: &ID3D11Device) -> Result<ID
     }
 }
 
-#[inline]
-fn create_blend_state_for_path_sprite(device: &ID3D11Device) -> Result<ID3D11BlendState> {
-    // If the feature level is set to greater than D3D_FEATURE_LEVEL_9_3, the display
-    // device performs the blend in linear space, which is ideal.
-    let mut desc = D3D11_BLEND_DESC::default();
-    desc.RenderTarget[0].BlendEnable = true.into();
-    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
-    unsafe {
-        let mut state = None;
-        device.CreateBlendState(&desc, Some(&mut state))?;
-        Ok(state.unwrap())
-    }
-}
-
-#[inline]
 fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11VertexShader> {
     unsafe {
         let mut shader = None;
@@ -2225,6 +2494,8 @@ pub(crate) mod shader_resources {
         SubpixelSprite,
         PolychromeSprite,
         PolychromeSpriteTransformed,
+        Mask,
+        MaskTransformed,
         EmojiRasterization,
     }
 
@@ -2318,6 +2589,14 @@ pub(crate) mod shader_resources {
                 ShaderModule::PolychromeSpriteTransformed => match target {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_TRANSFORMED_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_TRANSFORMED_FRAGMENT_BYTES,
+                },
+                ShaderModule::Mask => match target {
+                    ShaderTarget::Vertex => MASK_VERTEX_BYTES,
+                    ShaderTarget::Fragment => MASK_FRAGMENT_BYTES,
+                },
+                ShaderModule::MaskTransformed => match target {
+                    ShaderTarget::Vertex => MASK_TRANSFORMED_VERTEX_BYTES,
+                    ShaderTarget::Fragment => MASK_TRANSFORMED_FRAGMENT_BYTES,
                 },
                 ShaderModule::EmojiRasterization => match target {
                     ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
@@ -2414,6 +2693,8 @@ pub(crate) mod shader_resources {
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::PolychromeSpriteTransformed => "polychrome_sprite_transformed",
+                ShaderModule::Mask => "mask",
+                ShaderModule::MaskTransformed => "mask_transformed",
                 ShaderModule::EmojiRasterization => "emoji_rasterization",
             }
         }

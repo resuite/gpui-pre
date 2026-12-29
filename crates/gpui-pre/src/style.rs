@@ -7,9 +7,9 @@ use std::{
 use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
     CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
-    PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window, black, phi,
-    point, px, quad, rems, size,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, LinearGradient,
+    Pixels, Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun,
+    Window, black, phi, point, px, quad, rems, size,
 };
 use collections::HashSet;
 use refineable::Refineable;
@@ -277,6 +277,11 @@ pub struct Style {
 
     /// The fill color of this element
     pub background: Option<Fill>,
+
+    /// A linear gradient whose alpha fades the element and its children together,
+    /// as in CSS `mask-image`. CSS default geometry: the border box, and nothing
+    /// shows outside it.
+    pub mask_image: Option<LinearGradient>,
 
     /// The border color of this element
     pub border_color: Option<Hsla>,
@@ -703,6 +708,21 @@ impl Style {
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
+        match self.mask_image {
+            Some(mask) => window.with_mask(bounds, mask, |window| {
+                self.paint_contents(bounds, window, cx, continuation)
+            }),
+            None => self.paint_contents(bounds, window, cx, continuation),
+        }
+    }
+
+    fn paint_contents(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
         #[cfg(debug_assertions)]
         if self.debug_below {
             cx.set_global(DebugBelow)
@@ -831,6 +851,7 @@ impl Default for Style {
             flex_shrink: 1.0,
             flex_basis: Length::Auto,
             background: None,
+            mask_image: None,
             border_color: None,
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),

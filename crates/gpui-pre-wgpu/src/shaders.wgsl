@@ -529,6 +529,17 @@ fn gradient_stops_color(background: Background, t: f32, color0: vec4<f32>,
     return mix(color1, color2, gradient_edge(t, p1, p2));
 }
 
+// Position along the gradient line, from 0 to 1. The line is just long enough
+// for its ends to reach the box's corners, as in CSS.
+fn gradient_position(background: Background, position: vec2<f32>, bounds: Bounds) -> f32 {
+    // -90 degrees to match the CSS gradient angle.
+    let angle = background.gradient_angle_or_pattern_height;
+    let radians = (angle % 360.0 - 90.0) * M_PI_F / 180.0;
+    let direction = vec2<f32>(cos(radians), sin(radians));
+    let center = bounds.origin + bounds.size / 2.0;
+    return dot(position - center, direction) / dot(bounds.size, abs(direction)) + 0.5;
+}
+
 fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
     solid_color: vec4<f32>, color0: vec4<f32>, color1: vec4<f32>) -> vec4<f32> {
     var background_color = vec4<f32>(0.0);
@@ -539,16 +550,7 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
         }
         case 1u: {
             // Linear gradient background.
-            // -90 degrees to match the CSS gradient angle.
-            let angle = background.gradient_angle_or_pattern_height;
-            let radians = (angle % 360.0 - 90.0) * M_PI_F / 180.0;
-            let direction = vec2<f32>(cos(radians), sin(radians));
-
-            // Position along the gradient line, from 0 to 1.
-            // The line is just long enough for its ends to reach the box's corners, as in CSS.
-            let center = bounds.origin + bounds.size / 2.0;
-            let t = dot(position - center, direction) / dot(bounds.size, abs(direction)) + 0.5;
-
+            let t = gradient_position(background, position, bounds);
             let premultiplied = gradient_stops_color(background, t, color0, color1);
             let mixed = vec4<f32>(premultiplied.rgb / max(premultiplied.a, 1e-6), premultiplied.a);
             switch (background.color_space) {
@@ -1744,4 +1746,87 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
         1.0);
 
     return ycbcr_to_RGB * y_cb_cr;
+}
+
+
+// --- masks --- //
+
+struct Mask {
+    spatial_id: u32,
+    pad: u32,
+    bounds: Bounds,
+    content_mask: Bounds,
+    background: Background,
+}
+
+struct MaskVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) mask_id: u32,
+    @location(1) local_position: vec2<f32>,
+    @location(2) clip_distances: vec4<f32>,
+}
+
+@vertex
+fn vs_mask(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> MaskVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let mask = load_mask(instance_id);
+    var out = MaskVarying();
+    out.position = to_device_position(unit_vertex, mask.bounds);
+    out.mask_id = instance_id;
+    out.local_position = mask.bounds.origin + unit_vertex * mask.bounds.size;
+    out.clip_distances = distance_from_clip_rect(unit_vertex, mask.bounds, mask.content_mask);
+    return out;
+}
+
+fn mask_fragment_impl(mask: Mask, position: vec4<f32>, local_position: vec2<f32>) -> vec4<f32> {
+    let uv = position.xy / globals.viewport_size;
+    // Explicit level: the mask fragment shaders clip with early returns, and
+    // WebGPU rejects implicit-derivative sampling in non-uniform control flow.
+    let picture = textureSampleLevel(t_sprite, s_sprite, uv, 0.0);
+    // The mask follows the element's own box under transforms. Only alpha counts,
+    // so the stop colors are left out.
+    let t = gradient_position(mask.background, local_position, mask.bounds);
+    let alpha = gradient_stops_color(mask.background, t,
+        vec4<f32>(mask.background.colors[0].color.a),
+        vec4<f32>(mask.background.colors[1].color.a)).a;
+    return picture * alpha;
+}
+
+@fragment
+fn fs_mask(input: MaskVarying) -> @location(0) vec4<f32> {
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+    return mask_fragment_impl(load_mask(input.mask_id), input.position, input.local_position);
+}
+
+struct MaskTransformedVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) mask_id: u32,
+    @location(1) local_position: vec2<f32>,
+    @location(2) clip_distances: vec4<f32>,
+    @location(3) @interpolate(flat) clip_range: vec2<u32>,
+}
+
+@vertex
+fn vs_mask_transformed(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> MaskTransformedVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let mask = load_mask(instance_id);
+    let spatial = load_spatial_state(mask.spatial_id);
+    var out = MaskTransformedVarying();
+    out.position = to_device_position(unit_vertex, mask.bounds);
+    out.mask_id = instance_id;
+    out.local_position = mask.bounds.origin + unit_vertex * mask.bounds.size;
+    out.clip_distances = distance_from_clip_rect(unit_vertex, mask.bounds, mask.content_mask);
+    out.clip_range = vec2<u32>(mask.spatial_id + spatial.clip_start, spatial.clip_count);
+    out.position = transform_device_position(out.position, spatial.matrix);
+    return out;
+}
+
+@fragment
+fn fs_mask_transformed(input: MaskTransformedVarying) -> @location(0) vec4<f32> {
+    if (any(input.clip_distances < vec4<f32>(0.0)) || !inside_ancestor_clips(input.position.xy, input.clip_range.x, input.clip_range.y)) {
+        return vec4<f32>(0.0);
+    }
+    return mask_fragment_impl(load_mask(input.mask_id), input.position, input.local_position);
 }

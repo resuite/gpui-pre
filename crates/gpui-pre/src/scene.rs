@@ -5,8 +5,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Pixels,
-    Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla,
+    Pixels, Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
 };
 use std::{
     fmt::Debug,
@@ -38,14 +38,7 @@ impl From<bool> for PaddedBool32 {
 
 #[derive(Default)]
 #[expect(missing_docs)]
-pub struct Scene {
-    pub(crate) paint_operations: Vec<PaintOperation>,
-    /// Spatial state applied to newly inserted primitives. Zero is the identity fast path.
-    pub(crate) spatial_id: SpatialId,
-    /// Sparse affine state. IDs are one-based so `SpatialId(0)` needs no GPU lookup.
-    pub spatial_states: Vec<SpatialState>,
-    /// Ancestor clip rectangles referenced by transformed spatial states.
-    pub transform_clips: Vec<TransformedClip>,
+pub struct PrimitiveList {
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<DrawOrder>,
     pub shadows: Vec<Shadow>,
@@ -56,17 +49,80 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    pub masks: Vec<MaskGroup>,
 }
 
+/// The composite of a mask group: the surrounding scene treats it as one primitive.
+#[derive(Clone, Copy, Debug)]
 #[expect(missing_docs)]
-impl Scene {
-    pub fn clear(&mut self) {
-        self.paint_operations.clear();
-        self.spatial_id = SpatialId::IDENTITY;
-        self.spatial_states.clear();
-        self.transform_clips.clear();
+pub struct MaskMeta {
+    pub order: DrawOrder,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub background: Background,
+    pub spatial_id: SpatialId,
+}
+
+impl MaskMeta {
+    fn painted_bounds(&self, matrix: TransformationMatrix) -> Bounds<ScaledPixels> {
+        matrix.transform_scaled_bounds(self.bounds.intersect(&self.content_mask.bounds))
+    }
+
+    /// The mask's visible rectangle in whole device pixels, clipped to the window.
+    pub fn scissor_bounds(
+        &self,
+        matrix: TransformationMatrix,
+        viewport_size: Size<DevicePixels>,
+    ) -> Option<Bounds<DevicePixels>> {
+        let viewport = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: Size {
+                width: ScaledPixels(viewport_size.width.0 as f32),
+                height: ScaledPixels(viewport_size.height.0 as f32),
+            },
+        };
+        let bounds = self.painted_bounds(matrix).intersect(&viewport);
+        let left = bounds.origin.x.0.floor() as i32;
+        let top = bounds.origin.y.0.floor() as i32;
+        let right = (bounds.origin.x.0 + bounds.size.width.0).ceil() as i32;
+        let bottom = (bounds.origin.y.0 + bounds.size.height.0).ceil() as i32;
+        (right > left && bottom > top).then_some(Bounds {
+            origin: point(DevicePixels(left), DevicePixels(top)),
+            size: Size {
+                width: DevicePixels(right - left),
+                height: DevicePixels(bottom - top),
+            },
+        })
+    }
+}
+
+/// Moves the orders of a cached fragment into the range reserved for it.
+#[derive(Clone, Copy)]
+struct OrderShift {
+    min: DrawOrder,
+    base: DrawOrder,
+}
+
+impl OrderShift {
+    /// Only a mask that shows nothing can sit below `min`, and it is dropped.
+    fn apply(self, order: DrawOrder) -> DrawOrder {
+        self.base + order.saturating_sub(self.min)
+    }
+}
+
+/// Primitives painted into their own offscreen picture before being faded by `background`.
+pub struct MaskGroup {
+    #[allow(missing_docs)]
+    pub meta: MaskMeta,
+    #[allow(missing_docs)]
+    pub primitives: PrimitiveList,
+}
+
+impl PrimitiveList {
+    fn clear(&mut self) {
         self.primitive_bounds.clear();
         self.layer_stack.clear();
+        self.masks.clear();
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -77,46 +133,69 @@ impl Scene {
         self.surfaces.clear();
     }
 
-    pub fn len(&self) -> usize {
-        self.paint_operations.len()
+    fn is_empty(&self) -> bool {
+        self.masks.is_empty()
+            && self.paths.is_empty()
+            && self.shadows.is_empty()
+            && self.quads.is_empty()
+            && self.underlines.is_empty()
+            && self.monochrome_sprites.is_empty()
+            && self.subpixel_sprites.is_empty()
+            && self.polychrome_sprites.is_empty()
+            && self.surfaces.is_empty()
     }
 
-    pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
-        let order = self.primitive_bounds.insert(bounds);
-        self.layer_stack.push(order);
-        self.paint_operations
-            .push(PaintOperation::StartLayer(bounds));
-    }
-
-    pub fn pop_layer(&mut self) {
-        self.layer_stack.pop();
-        self.paint_operations.push(PaintOperation::EndLayer);
-    }
-
-    pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        let mut primitive = primitive.into();
-        *primitive.spatial_id_mut() = self.spatial_id;
-        let matrix = self.spatial_matrix(self.spatial_id);
-        self.insert_spatial_primitive(primitive, matrix);
-    }
-
-    fn insert_spatial_primitive(&mut self, primitive: Primitive, matrix: TransformationMatrix) {
-        let clipped_bounds = primitive.clipped_bounds(matrix);
-
-        if clipped_bounds.is_empty() {
-            return;
+    fn finish(&mut self) {
+        self.shadows.sort_by_key(|shadow| shadow.order);
+        self.quads.sort_by_key(|quad| quad.order);
+        self.paths.sort_by_key(|path| path.order);
+        self.underlines.sort_by_key(|underline| underline.order);
+        self.monochrome_sprites
+            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+        self.subpixel_sprites
+            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+        self.polychrome_sprites
+            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+        self.surfaces.sort_by_key(|surface| surface.order);
+        self.masks.sort_by_key(|group| group.meta.order);
+        for group in &mut self.masks {
+            group.primitives.finish();
         }
-
-        let order = self
-            .layer_stack
-            .last()
-            .copied()
-            .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
-        self.push_primitive(primitive, order);
     }
 
-    fn push_primitive(&mut self, mut primitive: Primitive, order: DrawOrder) {
-        match &mut primitive {
+    /// Batches of this list's primitives in paint order.
+    #[cfg_attr(
+        all(
+            any(target_os = "linux", target_os = "freebsd"),
+            not(any(feature = "x11", feature = "wayland"))
+        ),
+        allow(dead_code)
+    )]
+    pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
+        BatchIterator {
+            shadows_start: 0,
+            shadows_iter: self.shadows.iter().peekable(),
+            quads_start: 0,
+            quads_iter: self.quads.iter().peekable(),
+            paths_start: 0,
+            paths_iter: self.paths.iter().peekable(),
+            underlines_start: 0,
+            underlines_iter: self.underlines.iter().peekable(),
+            monochrome_sprites_start: 0,
+            monochrome_sprites_iter: self.monochrome_sprites.iter().peekable(),
+            subpixel_sprites_start: 0,
+            subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
+            polychrome_sprites_start: 0,
+            polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
+            surfaces_start: 0,
+            surfaces_iter: self.surfaces.iter().peekable(),
+            masks_start: 0,
+            masks_iter: self.masks.iter().peekable(),
+        }
+    }
+
+    fn push_primitive(&mut self, primitive: &mut Primitive, order: DrawOrder) {
+        match primitive {
             Primitive::Shadow(shadow) => {
                 shadow.order = order;
                 self.shadows.push(*shadow);
@@ -151,6 +230,169 @@ impl Scene {
                 self.surfaces.push(surface.clone());
             }
         }
+    }
+}
+
+#[derive(Default)]
+#[expect(missing_docs)]
+pub struct Scene {
+    pub(crate) paint_operations: Vec<PaintOperation>,
+    /// Spatial state applied to newly inserted primitives. Zero is the identity fast path.
+    pub(crate) spatial_id: SpatialId,
+    /// Sparse affine state. IDs are one-based so `SpatialId(0)` needs no GPU lookup.
+    pub spatial_states: Vec<SpatialState>,
+    /// Ancestor clip rectangles referenced by transformed spatial states.
+    pub transform_clips: Vec<TransformedClip>,
+    root: PrimitiveList,
+    /// Mask groups still being built, innermost last.
+    mask_stack: Vec<MaskGroup>,
+}
+
+impl std::ops::Deref for Scene {
+    type Target = PrimitiveList;
+
+    fn deref(&self) -> &Self::Target {
+        &self.root
+    }
+}
+
+#[expect(missing_docs)]
+impl Scene {
+    pub fn clear(&mut self) {
+        self.paint_operations.clear();
+        self.spatial_id = SpatialId::IDENTITY;
+        self.spatial_states.clear();
+        self.transform_clips.clear();
+        self.root.clear();
+        self.mask_stack.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.paint_operations.len()
+    }
+
+    fn active_list(&self) -> &PrimitiveList {
+        self.mask_stack
+            .last()
+            .map_or(&self.root, |group| &group.primitives)
+    }
+
+    fn active_list_mut(&mut self) -> &mut PrimitiveList {
+        match self.mask_stack.last_mut() {
+            Some(group) => &mut group.primitives,
+            None => &mut self.root,
+        }
+    }
+
+    pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
+        let list = self.active_list_mut();
+        let order = list.primitive_bounds.insert(bounds);
+        list.layer_stack.push(order);
+        self.paint_operations
+            .push(PaintOperation::StartLayer(bounds));
+    }
+
+    pub fn pop_layer(&mut self) {
+        self.active_list_mut().layer_stack.pop();
+        self.paint_operations.push(PaintOperation::EndLayer);
+    }
+
+    /// Starts a mask group: everything painted until [`Self::pop_mask`] is drawn
+    /// as one picture and then faded by the alpha of `background`.
+    pub fn push_mask(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+        background: Background,
+    ) {
+        self.insert_mask(MaskMeta {
+            order: 0,
+            bounds,
+            content_mask,
+            background,
+            spatial_id: self.spatial_id,
+        });
+    }
+
+    /// Opens the group at the current layer's order, or above what it overlaps.
+    fn insert_mask(&mut self, mut meta: MaskMeta) {
+        let painted = meta.painted_bounds(self.spatial_matrix(meta.spatial_id));
+        let list = self.active_list_mut();
+        meta.order = match list.layer_stack.last() {
+            Some(order) => *order,
+            None if painted.is_empty() => 0,
+            None => list.primitive_bounds.insert(painted),
+        };
+        self.push_mask_with_meta(meta);
+    }
+
+    fn push_mask_with_meta(&mut self, meta: MaskMeta) {
+        self.paint_operations.push(PaintOperation::StartMask(meta));
+        self.mask_stack.push(MaskGroup {
+            meta,
+            primitives: PrimitiveList::default(),
+        });
+    }
+
+    pub fn pop_mask(&mut self) {
+        self.paint_operations.push(PaintOperation::EndMask);
+        let group = self.mask_stack.pop().expect("pop_mask without push_mask");
+        let visible = !group
+            .meta
+            .bounds
+            .intersect(&group.meta.content_mask.bounds)
+            .is_empty()
+            && !group.primitives.is_empty()
+            && !group.meta.background.is_transparent();
+        if visible {
+            self.active_list_mut().masks.push(group);
+        }
+    }
+
+    /// Every primitive list in the order renderers draw them: this scene's own
+    /// list, then each mask group's list depth first.
+    pub fn primitive_lists(&self) -> Vec<&PrimitiveList> {
+        fn visit<'a>(list: &'a PrimitiveList, lists: &mut Vec<&'a PrimitiveList>) {
+            lists.push(list);
+            for group in &list.masks {
+                visit(&group.primitives, lists);
+            }
+        }
+        let mut lists = Vec::new();
+        visit(&self.root, &mut lists);
+        lists
+    }
+
+    pub fn in_mask(&self) -> bool {
+        !self.mask_stack.is_empty()
+    }
+
+    pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
+        let mut primitive = primitive.into();
+        *primitive.spatial_id_mut() = self.spatial_id;
+        let matrix = self.spatial_matrix(self.spatial_id);
+        self.insert_spatial_primitive(primitive, matrix);
+    }
+
+    fn insert_spatial_primitive(&mut self, mut primitive: Primitive, matrix: TransformationMatrix) {
+        let clipped_bounds = primitive.clipped_bounds(matrix);
+
+        if clipped_bounds.is_empty() {
+            return;
+        }
+
+        let order = {
+            let list = self.active_list_mut();
+            list.layer_stack
+                .last()
+                .copied()
+                .unwrap_or_else(|| list.primitive_bounds.insert(clipped_bounds))
+        };
+        self.push_primitive(primitive, order);
+    }
+
+    fn push_primitive(&mut self, mut primitive: Primitive, order: DrawOrder) {
+        self.active_list_mut().push_primitive(&mut primitive, order);
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
     }
@@ -158,65 +400,125 @@ impl Scene {
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         let mut spatial_map = vec![None; prev_scene.spatial_states.len() + 1];
         spatial_map[0] = Some(SpatialId::IDENTITY);
+        let operations = &prev_scene.paint_operations[range];
 
         // An enclosing layer assigns one order to every primitive inside it,
-        // so fall back to per-operation replay to keep the cached primitives at
-        // the current layer's order.
-        if self.layer_stack.last().is_some() {
-            for operation in &prev_scene.paint_operations[range] {
-                match operation {
-                    PaintOperation::Primitive(primitive) => {
-                        let primitive =
-                            self.replay_primitive(primitive, prev_scene, &mut spatial_map);
-                        let matrix = self.spatial_matrix(primitive.spatial_id());
-                        self.insert_spatial_primitive(primitive, matrix)
-                    }
-                    PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
-                    PaintOperation::EndLayer => self.pop_layer(),
-                }
-            }
-            return;
-        }
-
-        // Cached operations already have a stable internal paint order. Reserve
-        // a single order range for the whole fragment and shift the cached
-        // orders into it, instead of re-running a bounds-tree search per
-        // primitive. This keeps replay linear in the number of primitives.
-        let mut union: Option<Bounds<ScaledPixels>> = None;
-        let mut min_order = DrawOrder::MAX;
-        let mut max_order = 0;
-        for operation in &prev_scene.paint_operations[range.clone()] {
-            if let PaintOperation::Primitive(primitive) = operation {
-                let clipped_bounds =
-                    primitive.clipped_bounds(prev_scene.spatial_matrix(primitive.spatial_id()));
-                union = Some(match union {
-                    Some(bounds) => bounds.union(&clipped_bounds),
-                    None => clipped_bounds,
-                });
-                min_order = min_order.min(primitive.order());
-                max_order = max_order.max(primitive.order());
-            }
-        }
-
-        let base = match union {
-            Some(bounds) => self
-                .primitive_bounds
-                .insert_group(bounds, max_order - min_order),
-            None => 0,
+        // so insert each cached primitive again to keep it at the current
+        // layer's order. Otherwise shift the cached orders as a whole.
+        let shift = if self.active_list().layer_stack.is_empty() {
+            Some(self.reserve_orders(operations, prev_scene))
+        } else {
+            None
         };
 
-        for operation in &prev_scene.paint_operations[range] {
+        // A mask group is replayed whole and nothing else can enter it, so
+        // everything inside keeps the order it was recorded with.
+        let mut mask_depth = 0;
+        for operation in operations {
             match operation {
                 PaintOperation::Primitive(primitive) => {
-                    let order = base + (primitive.order() - min_order);
+                    let recorded = primitive.order();
                     let primitive = self.replay_primitive(primitive, prev_scene, &mut spatial_map);
-                    self.push_primitive(primitive, order);
+                    match shift {
+                        _ if mask_depth > 0 => self.push_primitive(primitive, recorded),
+                        Some(shift) => self.push_primitive(primitive, shift.apply(recorded)),
+                        None => {
+                            let matrix = self.spatial_matrix(primitive.spatial_id());
+                            self.insert_spatial_primitive(primitive, matrix)
+                        }
+                    }
                 }
                 // Route layers through the normal entry points so an enclosing
                 // layer stays on `layer_stack` for later live primitives, even
                 // if the replayed range is not layer-balanced.
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartMask(meta) => {
+                    let mut meta = *meta;
+                    if !meta.spatial_id.is_identity() {
+                        meta.spatial_id =
+                            self.remap_spatial(meta.spatial_id, prev_scene, &mut spatial_map);
+                    }
+                    match shift {
+                        _ if mask_depth > 0 => self.push_mask_with_meta(meta),
+                        Some(shift) => {
+                            meta.order = shift.apply(meta.order);
+                            self.push_mask_with_meta(meta);
+                        }
+                        None => self.insert_mask(meta),
+                    }
+                    mask_depth += 1;
+                }
+                PaintOperation::EndMask => {
+                    mask_depth -= 1;
+                    self.pop_mask();
+                }
+            }
+        }
+        debug_assert_eq!(mask_depth, 0, "a replayed range cannot cut a mask in half");
+    }
+
+    /// Cached operations already have a stable internal paint order. Reserves a
+    /// single order range for the whole fragment, to shift the cached orders into
+    /// instead of re-running a bounds-tree search per primitive. This keeps replay
+    /// linear in the number of primitives.
+    fn reserve_orders(&mut self, operations: &[PaintOperation], prev_scene: &Scene) -> OrderShift {
+        let mut union: Option<Bounds<ScaledPixels>> = None;
+        let mut min = DrawOrder::MAX;
+        let mut max = 0;
+        let mut mask_depth = 0;
+        for operation in operations {
+            let (bounds, order) = match operation {
+                PaintOperation::Primitive(primitive) if mask_depth == 0 => (
+                    primitive.clipped_bounds(prev_scene.spatial_matrix(primitive.spatial_id())),
+                    primitive.order(),
+                ),
+                PaintOperation::StartMask(meta) => {
+                    mask_depth += 1;
+                    let bounds = meta.painted_bounds(prev_scene.spatial_matrix(meta.spatial_id));
+                    if mask_depth > 1 || bounds.is_empty() {
+                        continue;
+                    }
+                    (bounds, meta.order)
+                }
+                PaintOperation::EndMask => {
+                    mask_depth -= 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            union = Some(union.map_or(bounds, |union| union.union(&bounds)));
+            min = min.min(order);
+            max = max.max(order);
+        }
+        let base = union.map_or(0, |bounds| {
+            self.active_list_mut()
+                .primitive_bounds
+                .insert_group(bounds, max - min)
+        });
+        OrderShift { min, base }
+    }
+
+    fn remap_spatial(
+        &mut self,
+        old_id: SpatialId,
+        previous: &Scene,
+        spatial_map: &mut [Option<SpatialId>],
+    ) -> SpatialId {
+        let index = old_id.index().expect("non-identity spatial id");
+        match spatial_map[index + 1] {
+            Some(id) => id,
+            None => {
+                let mut state = previous.spatial_states[index];
+                if state.clip_count != 0 {
+                    let start = state.clip_start as usize;
+                    let clips = &previous.transform_clips[start..start + state.clip_count as usize];
+                    state.clip_start = self.transform_clips.len() as u32;
+                    self.transform_clips.extend_from_slice(clips);
+                }
+                let id = self.push_spatial_state(state);
+                spatial_map[index + 1] = Some(id);
+                id
             }
         }
     }
@@ -230,23 +532,7 @@ impl Scene {
         let mut primitive = primitive.clone();
         let old_id = primitive.spatial_id();
         if old_id != SpatialId::IDENTITY {
-            let index = old_id.index().expect("non-identity spatial id");
-            let new_id = match spatial_map[index + 1] {
-                Some(id) => id,
-                None => {
-                    let mut state = previous.spatial_states[index];
-                    if state.clip_count != 0 {
-                        let start = state.clip_start as usize;
-                        let clips =
-                            &previous.transform_clips[start..start + state.clip_count as usize];
-                        state.clip_start = self.transform_clips.len() as u32;
-                        self.transform_clips.extend_from_slice(clips);
-                    }
-                    let id = self.push_spatial_state(state);
-                    spatial_map[index + 1] = Some(id);
-                    id
-                }
-            };
+            let new_id = self.remap_spatial(old_id, previous, spatial_map);
             *primitive.spatial_id_mut() = new_id;
         }
         primitive
@@ -272,45 +558,7 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
-        self.shadows.sort_by_key(|shadow| shadow.order);
-        self.quads.sort_by_key(|quad| quad.order);
-        self.paths.sort_by_key(|path| path.order);
-        self.underlines.sort_by_key(|underline| underline.order);
-        self.monochrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.subpixel_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.polychrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.surfaces.sort_by_key(|surface| surface.order);
-    }
-
-    #[cfg_attr(
-        all(
-            any(target_os = "linux", target_os = "freebsd"),
-            not(any(feature = "x11", feature = "wayland"))
-        ),
-        allow(dead_code)
-    )]
-    pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
-        BatchIterator {
-            shadows_start: 0,
-            shadows_iter: self.shadows.iter().peekable(),
-            quads_start: 0,
-            quads_iter: self.quads.iter().peekable(),
-            paths_start: 0,
-            paths_iter: self.paths.iter().peekable(),
-            underlines_start: 0,
-            underlines_iter: self.underlines.iter().peekable(),
-            monochrome_sprites_start: 0,
-            monochrome_sprites_iter: self.monochrome_sprites.iter().peekable(),
-            subpixel_sprites_start: 0,
-            subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
-            polychrome_sprites_start: 0,
-            polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
-            surfaces_start: 0,
-            surfaces_iter: self.surfaces.iter().peekable(),
-        }
+        self.root.finish();
     }
 }
 
@@ -332,12 +580,15 @@ pub(crate) enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    Mask,
 }
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+    StartMask(MaskMeta),
+    EndMask,
 }
 
 #[derive(Clone)]
@@ -459,6 +710,8 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    masks_start: usize,
+    masks_iter: Peekable<slice::Iter<'a, MaskGroup>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -491,6 +744,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            (
+                self.masks_iter.peek().map(|m| m.meta.order),
+                PrimitiveKind::Mask,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -683,6 +940,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            PrimitiveKind::Mask => {
+                let masks_start = self.masks_start;
+                let mut masks_end = masks_start + 1;
+                self.masks_iter.next();
+                while self
+                    .masks_iter
+                    .next_if(|group| (group.meta.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    masks_end += 1;
+                }
+                self.masks_start = masks_end;
+                Some(PrimitiveBatch::Masks(masks_start..masks_end))
+            }
         }
     }
 }
@@ -715,6 +986,7 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    Masks(Range<usize>),
 }
 
 impl PrimitiveBatch {
@@ -747,6 +1019,7 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            Self::Masks(range) => format!("masks ({})", range.len()),
         }
     }
 }
@@ -1528,7 +1801,7 @@ mod tests {
 
         let mut replayed = Scene::default();
         replayed.push_layer(at(0.0, 0.0, 100.0, 100.0));
-        let layer_order = *replayed.layer_stack.last().unwrap();
+        let layer_order = *replayed.root.layer_stack.last().unwrap();
         replayed.replay(0..cached.len(), &cached);
         replayed.pop_layer();
 
@@ -1536,7 +1809,7 @@ mod tests {
         // not their shifted internal orders.
         assert_eq!(replayed.quads[0].order, layer_order);
         assert_eq!(replayed.quads[1].order, layer_order);
-        assert!(replayed.layer_stack.is_empty());
+        assert!(replayed.root.layer_stack.is_empty());
     }
 
     #[test]
@@ -1551,14 +1824,14 @@ mod tests {
 
         let mut replayed = Scene::default();
         replayed.replay(0..cached.len(), &cached);
-        let layer_order = *replayed.layer_stack.last().unwrap();
+        let layer_order = *replayed.root.layer_stack.last().unwrap();
 
         // A live primitive after the range must inherit the open layer.
         replayed.insert_primitive(prim(0, 1.0, 1.0, 5.0, 5.0));
         assert_eq!(replayed.quads[1].order, layer_order);
 
         replayed.pop_layer();
-        assert!(replayed.layer_stack.is_empty());
+        assert!(replayed.root.layer_stack.is_empty());
     }
 
     #[test]
@@ -1579,5 +1852,279 @@ mod tests {
         // fragment's order instead of being forced above it.
         replayed.insert_primitive(prim(0, 50.0, 50.0, 5.0, 5.0));
         assert_eq!(replayed.quads[0].order, replayed.quads[1].order);
+    }
+
+    fn mask_bounds() -> (Bounds<ScaledPixels>, ContentMask<ScaledPixels>) {
+        (
+            at(10.0, 10.0, 200.0, 200.0),
+            ContentMask {
+                bounds: at(0.0, 0.0, 1000.0, 1000.0),
+            },
+        )
+    }
+
+    fn fade_mask() -> Background {
+        crate::linear_gradient_stops(
+            180.0,
+            &[
+                crate::linear_color_stop(crate::transparent_black(), 0.0),
+                crate::linear_color_stop(crate::black(), 0.1),
+                crate::linear_color_stop(crate::black(), 0.9),
+                crate::linear_color_stop(crate::transparent_black(), 1.0),
+            ],
+        )
+    }
+
+    fn push_test_mask(scene: &mut Scene, bounds: Bounds<ScaledPixels>) {
+        let (_, content_mask) = mask_bounds();
+        scene.push_mask(bounds, content_mask, fade_mask());
+    }
+
+    #[test]
+    fn mask_groups_keep_inner_primitives_apart() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(prim(0, 0.0, 0.0, 50.0, 50.0));
+        push_test_mask(&mut scene, at(10.0, 10.0, 200.0, 200.0));
+        scene.insert_primitive(prim(0, 20.0, 20.0, 50.0, 50.0));
+        scene.insert_primitive(prim(0, 30.0, 30.0, 50.0, 50.0));
+        scene.pop_mask();
+        scene.insert_primitive(prim(0, 60.0, 60.0, 50.0, 50.0));
+        scene.finish();
+
+        assert_eq!(scene.quads.len(), 2);
+        assert_eq!(scene.masks.len(), 1);
+        assert_eq!(scene.masks[0].primitives.quads.len(), 2);
+        let group_order = scene.masks[0].meta.order;
+        assert!(scene.quads[0].order < group_order);
+        assert!(group_order < scene.quads[1].order);
+        let inner = &scene.masks[0].primitives.quads;
+        assert!(inner[0].order < inner[1].order);
+        assert!(matches!(
+            scene.paint_operations[1],
+            PaintOperation::StartMask(_)
+        ));
+        assert_eq!(scene.len(), 6);
+        assert_eq!(
+            batch_labels(&scene),
+            vec![
+                "quads (1)".to_string(),
+                "masks (1)".to_string(),
+                "quads (1)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_mask_groups_nest_and_sort_their_own_lists() {
+        let mut scene = Scene::default();
+        push_test_mask(&mut scene, at(0.0, 0.0, 200.0, 200.0));
+        scene.insert_primitive(prim(0, 0.0, 0.0, 20.0, 20.0));
+        push_test_mask(&mut scene, at(10.0, 10.0, 100.0, 100.0));
+        scene.insert_primitive(prim(0, 20.0, 20.0, 20.0, 20.0));
+        scene.pop_mask();
+        scene.insert_primitive(prim(0, 30.0, 30.0, 20.0, 20.0));
+        scene.pop_mask();
+        scene.finish();
+
+        assert_eq!(scene.masks.len(), 1);
+        let outer = &scene.masks[0];
+        assert_eq!(outer.primitives.quads.len(), 2);
+        assert_eq!(outer.primitives.masks.len(), 1);
+        assert_eq!(outer.primitives.masks[0].primitives.quads.len(), 1);
+        let outer_primitive_order = outer.primitives.quads[0].order;
+        let nested_order = outer.primitives.masks[0].meta.order;
+        let later_primitive_order = outer.primitives.quads[1].order;
+        assert!(outer_primitive_order < nested_order);
+        assert!(nested_order < later_primitive_order);
+        let lists = scene.primitive_lists();
+        assert_eq!(lists.len(), 3);
+        assert_eq!(lists[1].quads.len(), 2);
+        assert_eq!(lists[2].quads.len(), 1);
+    }
+
+    #[test]
+    fn empty_or_clipped_mask_groups_are_dropped() {
+        let mut scene = Scene::default();
+        let (bounds, content_mask) = mask_bounds();
+        scene.push_mask(bounds, content_mask, fade_mask());
+        scene.pop_mask();
+
+        scene.push_mask(
+            at(0.0, 0.0, 10.0, 10.0),
+            ContentMask {
+                bounds: at(50.0, 50.0, 10.0, 10.0),
+            },
+            fade_mask(),
+        );
+        scene.insert_primitive(prim(0, 0.0, 0.0, 10.0, 10.0));
+        scene.pop_mask();
+
+        scene.push_mask(
+            bounds,
+            content_mask,
+            crate::linear_gradient_stops(
+                180.0,
+                &[
+                    crate::linear_color_stop(crate::transparent_black(), 0.0),
+                    crate::linear_color_stop(crate::transparent_black(), 1.0),
+                ],
+            ),
+        );
+        scene.insert_primitive(prim(0, 20.0, 20.0, 10.0, 10.0));
+        scene.pop_mask();
+
+        scene.finish();
+        assert!(scene.masks.is_empty());
+        assert!(scene.quads.is_empty());
+        assert_eq!(
+            scene
+                .paint_operations
+                .iter()
+                .filter(|operation| matches!(operation, PaintOperation::StartMask(_)))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn replay_preserves_mask_groups_nesting_and_orders() {
+        let mut previous = Scene::default();
+        previous.insert_primitive(prim(0, 0.0, 0.0, 30.0, 30.0));
+        push_test_mask(&mut previous, at(10.0, 10.0, 200.0, 200.0));
+        previous.insert_primitive(prim(0, 20.0, 20.0, 40.0, 40.0));
+        push_test_mask(&mut previous, at(20.0, 20.0, 100.0, 100.0));
+        previous.insert_primitive(prim(0, 30.0, 30.0, 10.0, 10.0));
+        previous.pop_mask();
+        previous.insert_primitive(prim(0, 40.0, 40.0, 10.0, 10.0));
+        previous.pop_mask();
+        previous.insert_primitive(prim(0, 50.0, 50.0, 30.0, 30.0));
+        previous.finish();
+
+        let mut replayed = Scene::default();
+        replayed.insert_primitive(prim(0, 0.0, 0.0, 40.0, 40.0));
+        replayed.replay(0..previous.len(), &previous);
+        replayed.insert_primitive(prim(0, 60.0, 60.0, 40.0, 40.0));
+        replayed.finish();
+
+        assert_eq!(replayed.quads.len(), 4);
+        assert_eq!(replayed.masks.len(), 1);
+        let group = &replayed.masks[0];
+        assert_eq!(group.primitives.quads.len(), 2);
+        assert_eq!(group.primitives.masks.len(), 1);
+        assert_eq!(group.primitives.masks[0].primitives.quads.len(), 1);
+        assert!(replayed.quads[1].order < group.meta.order);
+        assert!(group.meta.order < replayed.quads[2].order);
+        let inner = &group.primitives.quads;
+        assert!(inner[0].order < group.primitives.masks[0].meta.order);
+        assert!(group.primitives.masks[0].meta.order < inner[1].order);
+        assert!(
+            batch_labels(&replayed)
+                .iter()
+                .any(|label| label == "masks (1)")
+        );
+        assert_eq!(replayed.paint_operations.len(), previous.len() + 2);
+        assert!(matches!(
+            replayed.paint_operations[2],
+            PaintOperation::StartMask(_)
+        ));
+        assert!(matches!(
+            replayed.paint_operations[8],
+            PaintOperation::EndMask
+        ));
+    }
+
+    #[test]
+    fn replay_into_an_open_mask_places_primitives_in_that_group() {
+        let mut cached = Scene::default();
+        cached.insert_primitive(prim(0, 0.0, 0.0, 10.0, 10.0));
+        cached.insert_primitive(prim(0, 5.0, 5.0, 10.0, 10.0));
+
+        let mut scene = Scene::default();
+        push_test_mask(&mut scene, at(0.0, 0.0, 200.0, 200.0));
+        scene.replay(0..cached.len(), &cached);
+        scene.insert_primitive(prim(0, 8.0, 8.0, 10.0, 10.0));
+        scene.pop_mask();
+        scene.finish();
+
+        assert!(scene.quads.is_empty());
+        assert_eq!(scene.masks.len(), 1);
+        let inner = &scene.masks[0].primitives.quads;
+        assert_eq!(inner.len(), 3);
+    }
+
+    #[test]
+    fn a_moved_mask_group_is_ordered_where_it_is_painted() {
+        let mut scene = Scene::default();
+        for _ in 0..3 {
+            scene.insert_primitive(prim(0, 500.0, 0.0, 50.0, 50.0));
+        }
+        scene.spatial_id = scene.push_spatial_state(SpatialState {
+            matrix: TransformationMatrix::unit()
+                .translate(point(ScaledPixels(500.0), ScaledPixels(0.0))),
+            clip_start: 0,
+            clip_count: 0,
+        });
+        push_test_mask(&mut scene, at(0.0, 0.0, 50.0, 50.0));
+        scene.insert_primitive(prim(0, 0.0, 0.0, 50.0, 50.0));
+        scene.pop_mask();
+        scene.finish();
+
+        assert!(scene.quads[2].order < scene.masks[0].meta.order);
+    }
+
+    #[test]
+    fn replay_inside_a_layer_gives_mask_groups_the_layer_order() {
+        let mut previous = Scene::default();
+        for _ in 0..5 {
+            previous.insert_primitive(prim(0, 0.0, 0.0, 50.0, 50.0));
+        }
+        push_test_mask(&mut previous, at(0.0, 0.0, 50.0, 50.0));
+        previous.insert_primitive(prim(0, 0.0, 0.0, 20.0, 20.0));
+        previous.insert_primitive(prim(0, 0.0, 0.0, 20.0, 20.0));
+        previous.pop_mask();
+        previous.finish();
+
+        let mut replayed = Scene::default();
+        replayed.push_layer(at(0.0, 0.0, 100.0, 100.0));
+        let layer_order = *replayed.root.layer_stack.last().unwrap();
+        replayed.replay(0..previous.len(), &previous);
+        replayed.pop_layer();
+        replayed.finish();
+
+        let group = &replayed.masks[0];
+        assert_eq!(group.meta.order, layer_order);
+        let inner = &group.primitives.quads;
+        assert!(inner[0].order < inner[1].order);
+    }
+
+    #[test]
+    fn replay_remaps_spatial_state_on_mask_groups() {
+        let mut previous = Scene::default();
+        previous.spatial_id = previous.push_spatial_state(SpatialState {
+            matrix: TransformationMatrix::unit()
+                .translate(point(ScaledPixels(100.0), ScaledPixels(0.0))),
+            clip_start: 0,
+            clip_count: 0,
+        });
+        push_test_mask(&mut previous, at(0.0, 0.0, 100.0, 100.0));
+        previous.insert_primitive(prim(0, 0.0, 0.0, 20.0, 20.0));
+        previous.pop_mask();
+        previous.spatial_id = SpatialId::IDENTITY;
+        previous.finish();
+
+        let mut replayed = Scene::default();
+        replayed.replay(0..previous.len(), &previous);
+        replayed.finish();
+
+        let group_spatial = replayed.masks[0].meta.spatial_id;
+        assert!(!group_spatial.is_identity());
+        assert_eq!(
+            replayed.spatial_matrix(group_spatial),
+            TransformationMatrix::unit().translate(point(ScaledPixels(100.0), ScaledPixels(0.0)))
+        );
+        assert_eq!(
+            replayed.masks[0].primitives.quads[0].spatial_id,
+            group_spatial
+        );
     }
 }
