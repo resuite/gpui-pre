@@ -96,11 +96,20 @@ fn read_color_stop(cursor: ptr<function, InstanceCursor>) -> LinearColorStop {
     return LinearColorStop(read_hsla(cursor), read_f32(cursor));
 }
 
+fn read_solid_words(cursor: ptr<function, InstanceCursor>) -> array<u32, 4> {
+    return array<u32, 4>(
+        read_word(cursor),
+        read_word(cursor),
+        read_word(cursor),
+        read_word(cursor),
+    );
+}
+
 fn read_background(cursor: ptr<function, InstanceCursor>) -> Background {
     return Background(
         read_word(cursor),
         read_word(cursor),
-        read_hsla(cursor),
+        read_solid_words(cursor),
         read_f32(cursor),
         array<LinearColorStop, 2>(
             read_color_stop(cursor),

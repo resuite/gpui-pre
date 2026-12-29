@@ -5,8 +5,8 @@
 //! one-based `spatial_id` (`0` is identity and needs no GPU lookup).
 
 use gpui::{
-    AtlasTile, Background, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, PaddedBool32,
-    ScaledPixels,
+    AtlasTile, BorderStyle, Bounds, ContentMask, Corners, Edges, GpuBackground, Hsla, PaddedBool32,
+    Point, ScaledPixels,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -16,7 +16,7 @@ pub struct GpuQuad {
     pub border_style: BorderStyle,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
-    pub background: Background,
+    pub background: GpuBackground,
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
@@ -29,7 +29,7 @@ impl From<&gpui::Quad> for GpuQuad {
             border_style: value.border_style,
             bounds: value.bounds,
             content_mask: value.content_mask,
-            background: value.background,
+            background: GpuBackground::from(&value.background),
             border_color: value.border_color,
             corner_radii: value.corner_radii,
             border_widths: value.border_widths,
@@ -149,6 +149,16 @@ impl From<&gpui::PolychromeSprite> for GpuPolychromeSprite {
     }
 }
 
+/// One vertex of a path, already in screen space.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct PathRasterizationSprite {
+    pub xy_position: Point<ScaledPixels>,
+    pub st_position: Point<f32>,
+    pub color: GpuBackground,
+    pub bounds: Bounds<ScaledPixels>,
+}
+
 /// Packed spatial state uploaded to `t2`. Layout matches HLSL `SpatialState`:
 /// row-major matrix coefficients, translation, absolute clip start, clip count.
 #[derive(Clone, Copy, Debug)]
@@ -200,5 +210,6 @@ const _: [(); 112] = [(); std::mem::size_of::<GpuShadow>()];
 const _: [(); 64] = [(); std::mem::size_of::<GpuUnderline>()];
 const _: [(); 112] = [(); std::mem::size_of::<GpuMonochromeSprite>()];
 const _: [(); 96] = [(); std::mem::size_of::<GpuPolychromeSprite>()];
+const _: [(); 104] = [(); std::mem::size_of::<PathRasterizationSprite>()];
 const _: [(); 32] = [(); std::mem::size_of::<GpuSpatialState>()];
 const _: [(); 40] = [(); std::mem::size_of::<GpuTransformedClip>()];

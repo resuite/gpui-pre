@@ -502,6 +502,29 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the width of the element's outline. An outline takes no layout space and
+    /// is drawn outside the border box.
+    /// [Docs](https://developer.mozilla.org/en-US/docs/Web/CSS/outline-width)
+    fn outline_width(mut self, width: impl Into<AbsoluteLength>) -> Self {
+        self.style().outline_width = Some(width.into());
+        self
+    }
+
+    /// Sets the color of the element's outline.
+    /// [Docs](https://developer.mozilla.org/en-US/docs/Web/CSS/outline-color)
+    fn outline_color(mut self, color: impl Into<Hsla>) -> Self {
+        self.style().outline_color = Some(color.into());
+        self
+    }
+
+    /// Sets the space between the element's outline and its border box. A negative
+    /// value moves the outline inside the element.
+    /// [Docs](https://developer.mozilla.org/en-US/docs/Web/CSS/outline-offset)
+    fn outline_offset(mut self, offset: impl Into<AbsoluteLength>) -> Self {
+        self.style().outline_offset = Some(offset.into());
+        self
+    }
+
     /// Returns a mutable reference to the text style that has been configured on this element.
     fn text_style(&mut self) -> &mut TextStyleRefinement {
         let style: &mut StyleRefinement = self.style();

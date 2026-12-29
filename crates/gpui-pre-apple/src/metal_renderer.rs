@@ -7,7 +7,7 @@ use cocoa::{
     quartzcore::AutoresizingMask,
 };
 use gpui::{
-    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, GpuBackground, PaintSurface, Path, Point,
     PrimitiveBatch, ScaledPixels, Scene, Size, SpatialId, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -156,7 +156,7 @@ pub struct GpuQuad {
     pub border_style: gpui::BorderStyle,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
-    pub background: Background,
+    pub background: GpuBackground,
     pub border_color: gpui::Hsla,
     pub corner_radii: gpui::Corners<ScaledPixels>,
     pub border_widths: gpui::Edges<ScaledPixels>,
@@ -169,7 +169,7 @@ impl From<&gpui::Quad> for GpuQuad {
             border_style: value.border_style,
             bounds: value.bounds,
             content_mask: value.content_mask,
-            background: value.background,
+            background: GpuBackground::from(&value.background),
             border_color: value.border_color,
             corner_radii: value.corner_radii,
             border_widths: value.border_widths,
@@ -294,7 +294,7 @@ impl From<&gpui::PolychromeSprite> for GpuPolychromeSprite {
 pub struct PathRasterizationVertex {
     pub xy_position: Point<ScaledPixels>,
     pub st_position: Point<f32>,
-    pub color: Background,
+    pub color: GpuBackground,
     pub bounds: Bounds<ScaledPixels>,
 }
 
@@ -1052,13 +1052,14 @@ impl MetalRenderer {
             let count: usize = paths.iter().map(|path| path.vertices.len()).sum();
             writer.write_iter_count(
                 paths.iter().flat_map(|path| {
+                    let color = GpuBackground::from(&path.color);
                     path.vertices
                         .iter()
                         .map(move |v| TransformedPathRasterizationVertex {
                             path_vertex: PathRasterizationVertex {
                                 xy_position: v.xy_position,
                                 st_position: v.st_position,
-                                color: path.color,
+                                color,
                                 bounds: path.bounds.intersect(&path.content_mask.bounds),
                             },
                             spatial_id: path.spatial_id,
@@ -1071,10 +1072,11 @@ impl MetalRenderer {
             let count: usize = paths.iter().map(|path| path.vertices.len()).sum();
             writer.write_iter_count(
                 paths.iter().flat_map(|path| {
+                    let color = GpuBackground::from(&path.color);
                     path.vertices.iter().map(move |v| PathRasterizationVertex {
                         xy_position: v.xy_position,
                         st_position: v.st_position,
-                        color: path.color,
+                        color,
                         bounds: path.bounds.intersect(&path.content_mask.bounds),
                     })
                 }),

@@ -4352,17 +4352,7 @@ impl Window {
             return None;
         }
 
-        // CSS keeps square corners square, and eases small radii in to avoid a jump from zero.
-        let corner_radii = element_corner_radii.map(|radius| {
-            let (radius, spread) = (radius.0, spread.0);
-            ScaledPixels(if radius <= 0. {
-                0.
-            } else if radius < spread {
-                radius + spread * (1. + (radius / spread - 1.).powi(3))
-            } else {
-                (radius + spread).max(0.)
-            })
-        });
+        let corner_radii = spread_corner_radii(element_corner_radii, spread);
         let bounds = (element_bounds + offset).dilate(spread);
         Some((bounds, corner_radii, blur_radius))
     }
@@ -4559,7 +4549,81 @@ impl Window {
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
         };
+        self.insert_quad(quad);
+    }
 
+    /// Paint a CSS `outline`: a ring `width` thick that sits `offset` away from the element's
+    /// border box and follows its rounded corners. A negative `offset` moves the ring inside the
+    /// element, as far as each outer side staying twice the ring's width allows. The ring takes
+    /// no layout space, and it is painted in full even where the element hides its own overflow;
+    /// ancestors still clip it.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_outline(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        width: Pixels,
+        color: Hsla,
+        offset: Pixels,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let color = color.opacity(self.element_opacity());
+        if !(width.0 > 0.) || color.is_transparent() {
+            return;
+        }
+
+        let scale_factor = self.scale_factor();
+        // The ring is a whole number of device pixels thick, measured out from the element's
+        // snapped edges, so that it lines up with the border box between device pixels.
+        let width = self.snap_stroke(width);
+        let element_bounds = self.snap_bounds(bounds);
+        let offset = ScaledPixels(round_to_device_pixel(offset.0, scale_factor));
+        // As in CSS, an outline pulled inside the element keeps each outer side at least
+        // twice its width, which stops a large negative offset at the middle of the element.
+        let spread = point(
+            ScaledPixels((offset.0 + width.0).max(width.0 - element_bounds.size.width.0 / 2.)),
+            ScaledPixels((offset.0 + width.0).max(width.0 - element_bounds.size.height.0 / 2.)),
+        );
+        let outline_bounds = Bounds::from_corners(
+            element_bounds.origin - spread,
+            element_bounds.bottom_right() + spread,
+        );
+        // The inner edge follows the element's rounded corners and the ring's width carries
+        // on outwards. Square corners stay square.
+        let corner_radii = corner_radii.scale(scale_factor);
+        let gap = ScaledPixels(offset.0.max(0.));
+        let outside = width.0 + offset.0.min(0.);
+        let corner_radii = spread_corner_radii(corner_radii, gap)
+            .map(|radius| {
+                ScaledPixels(if radius.0 > 0. {
+                    (radius.0 + outside).max(0.)
+                } else {
+                    0.
+                })
+            })
+            .clamp_radii_for_quad_size(outline_bounds.size);
+        // The ring's own color with no alpha, as the border paints its background, keeps
+        // the antialiased inner edge from blending toward black.
+        let mut background = color;
+        background.a = 0.;
+        self.insert_quad(Quad {
+            spatial_id: crate::SpatialId::IDENTITY,
+            order: 0,
+            bounds: outline_bounds,
+            content_mask: self.snapped_content_mask(),
+            background: background.into(),
+            border_color: color,
+            corner_radii,
+            border_widths: Edges::all(width),
+            border_style: BorderStyle::Solid,
+        });
+    }
+
+    /// Paint a quad into the scene. A quad whose background is transparent only shows its border,
+    /// so it is split into four strips around its empty interior to avoid shading it.
+    fn insert_quad(&mut self, quad: Quad) {
         if !quad.background.is_transparent() {
             self.next_frame.scene.insert_primitive(quad);
             return;
@@ -7564,6 +7628,25 @@ impl From<[u8; 20]> for ElementId {
     }
 }
 
+/// Grows an element's corner radii by `spread`, following CSS: square corners stay
+/// square, and small radii ease in so that they do not jump when a spread starts.
+/// A negative spread shrinks the radii.
+fn spread_corner_radii(
+    radii: Corners<ScaledPixels>,
+    spread: ScaledPixels,
+) -> Corners<ScaledPixels> {
+    radii.map(|radius| {
+        let (radius, spread) = (radius.0, spread.0);
+        ScaledPixels(if radius <= 0. {
+            0.
+        } else if radius < spread {
+            radius + spread * (1. + (radius / spread - 1.).powi(3))
+        } else {
+            (radius + spread).max(0.)
+        })
+    })
+}
+
 /// A rectangle to be rendered in the window at the given position and size.
 /// Passed as an argument [`Window::paint_quad`].
 #[derive(Clone)]
@@ -7674,12 +7757,13 @@ mod tests {
 
     use crate::{
         AnyWindowHandle, AppContext as _, Bounds, BoxShadow, Context, DispatchPhase, Div,
-        DragMoveEvent, Empty, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
-        FocusHandle, InputEvent as _, InteractiveElement as _, IntoElement, LongPressEvent,
-        MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Quad, Render,
-        RequestFrameOptions, ScaledPixels, Shadow, ShadowMode, StatefulInteractiveElement as _,
-        Styled, TestAppContext, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Window,
-        WindowAppearance, WindowOptions, black, canvas, div, point, px, size, white,
+        DragMoveEvent, Edges, Empty, ExternalDragPayload, ExternalPaths, FileDragPaths,
+        FileDropEvent, FocusHandle, InputEvent as _, InteractiveElement as _, IntoElement,
+        LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
+        Quad, Render, RequestFrameOptions, ScaledPixels, Shadow, ShadowMode,
+        StatefulInteractiveElement as _, Styled, TestAppContext, TouchDragEvent, TouchEvent,
+        TouchId, TouchPhase, Window, WindowAppearance, WindowOptions, black, canvas, div, point,
+        px, size, white,
     };
 
     struct EmptyView;
@@ -7696,6 +7780,12 @@ mod tests {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div().size_full().children((self.0)())
         }
+    }
+
+    /// Paints the elements and returns the frame's quads in insertion order.
+    fn paint_quads(cx: &mut TestAppContext, elements: fn() -> Vec<Div>) -> (Vec<Quad>, f32) {
+        let (_, quads, scale_factor) = paint_shadows(cx, elements);
+        (quads, scale_factor)
     }
 
     fn box_shadow(x: f32, y: f32, blur: f32, spread: f32, inset: bool) -> BoxShadow {
@@ -7851,6 +7941,316 @@ mod tests {
             ]
         });
         assert!(shadows[0].order > quads[0].order);
+    }
+
+    #[gpui::test]
+    fn outline_sits_a_whole_offset_outside_the_border_box(cx: &mut TestAppContext) {
+        let (quads, scale_factor) = paint_quads(cx, || {
+            vec![
+                div()
+                    .absolute()
+                    .left(px(10.3))
+                    .top(px(10.7))
+                    .w(px(39.8))
+                    .h(px(20.1))
+                    .bg(white())
+                    .rounded(px(6.))
+                    .outline_width(px(2.))
+                    .outline_offset(px(3.))
+                    .outline_color(black()),
+            ]
+        });
+        // A ring with an interior paints as four strips, all with the ring's geometry.
+        let (background, outline) = (&quads[0], &quads[1]);
+        assert_eq!(
+            outline.border_widths,
+            Edges::all(ScaledPixels(2. * scale_factor))
+        );
+        // The ring's outer edge is the element's snapped box, 3 + 2 device pixels out.
+        assert_eq!(
+            outline.bounds,
+            background.bounds.dilate(ScaledPixels(5. * scale_factor))
+        );
+        assert_eq!(
+            outline.corner_radii.top_left,
+            ScaledPixels(11. * scale_factor)
+        );
+        assert_eq!(outline.border_color, black());
+        // Only the ring is painted; the element and the gap show through.
+        assert!(outline.background.is_transparent());
+    }
+
+    #[gpui::test]
+    fn outline_corners_follow_css_spread(cx: &mut TestAppContext) {
+        fn corner(cx: &mut TestAppContext, elements: fn() -> Vec<Div>) -> f32 {
+            let (quads, scale_factor) = paint_quads(cx, elements);
+            quads.last().unwrap().corner_radii.top_left.0 / scale_factor
+        }
+        fn outlined(radius: f32) -> Vec<Div> {
+            vec![
+                div()
+                    .size(px(40.))
+                    .rounded(px(radius))
+                    .outline_width(px(2.))
+                    .outline_offset(px(6.))
+                    .outline_color(black()),
+            ]
+        }
+        // The radius grows with the offset plus the width: 6 + 2.
+        assert_eq!(corner(cx, || outlined(10.)), 18.);
+        // Square corners stay square.
+        assert_eq!(corner(cx, || outlined(0.)), 0.);
+        // A small radius eases in instead of jumping.
+        // The inner radius eases in from the offset, and the ring's width carries on
+        // outside it.
+        let eased = corner(cx, || outlined(2.));
+        let expected = 2. + 6. * (1. - (1f32 - 2. / 6.).powi(3)) + 2.;
+        assert!((eased - expected).abs() < 1e-4, "{eased} != {expected}");
+    }
+
+    #[gpui::test]
+    fn negative_outline_offset_moves_the_ring_inside(cx: &mut TestAppContext) {
+        let (quads, scale_factor) = paint_quads(cx, || {
+            vec![
+                div()
+                    .size(px(40.))
+                    .bg(white())
+                    .outline_width(px(2.))
+                    .outline_offset(px(-3.))
+                    .outline_color(black()),
+            ]
+        });
+        let (background, outline) = (&quads[0], &quads[1]);
+        // From 3px inside the border box to 1px inside it.
+        assert_eq!(
+            outline.bounds,
+            background.bounds.dilate(ScaledPixels(-scale_factor))
+        );
+        assert_eq!(
+            outline.border_widths,
+            Edges::all(ScaledPixels(2. * scale_factor))
+        );
+    }
+
+    #[gpui::test]
+    fn outline_without_offset_sits_on_the_border_box(cx: &mut TestAppContext) {
+        let (quads, scale_factor) = paint_quads(cx, || {
+            vec![
+                div()
+                    .size(px(40.))
+                    .bg(white())
+                    .rounded(px(3.))
+                    .outline_width(px(4.))
+                    .outline_color(black()),
+            ]
+        });
+        let (background, outline) = (&quads[0], &quads[1]);
+        assert_eq!(
+            outline.bounds,
+            background.bounds.dilate(ScaledPixels(4. * scale_factor))
+        );
+        assert_eq!(
+            outline.border_widths,
+            Edges::all(ScaledPixels(4. * scale_factor))
+        );
+        // A radius smaller than the ring is kept inside it, and the ring's width
+        // carries on around the outside.
+        assert_eq!(
+            outline.corner_radii.top_left,
+            ScaledPixels(7. * scale_factor)
+        );
+    }
+
+    #[gpui::test]
+    fn negative_outline_offset_keeps_rounded_corners(cx: &mut TestAppContext) {
+        let (quads, scale_factor) = paint_quads(cx, || {
+            let ring = |radius, offset| {
+                div()
+                    .size(px(40.))
+                    .rounded(px(radius))
+                    .outline_width(px(8.))
+                    .outline_offset(px(offset))
+                    .outline_color(black().opacity(0.5))
+            };
+            vec![
+                ring(10., -9.),
+                ring(10., -10.),
+                ring(10., -18.),
+                ring(0., -2.),
+            ]
+        });
+        // The outer radius shrinks along with the offset, until nothing is left of it.
+        let mut radii = quads
+            .iter()
+            .map(|quad| quad.corner_radii.top_left.0 / scale_factor)
+            .collect::<Vec<_>>();
+        radii.dedup();
+        assert_eq!(radii, [9., 8., 0.]);
+    }
+
+    #[gpui::test]
+    fn a_large_negative_outline_offset_stops_at_the_middle(cx: &mut TestAppContext) {
+        let (quads, scale_factor) = paint_quads(cx, || {
+            vec![
+                div()
+                    .size(px(40.))
+                    .bg(white())
+                    .outline_width(px(4.))
+                    .outline_offset(px(-100.))
+                    .outline_color(black()),
+            ]
+        });
+        // The ring is still painted, and as in CSS each outer side stays at least
+        // twice the ring's width.
+        assert_eq!(quads.len(), 2);
+        let outline = &quads[1];
+        assert_eq!(
+            outline.bounds.size,
+            size(
+                ScaledPixels(2. * outline.border_widths.left.0),
+                ScaledPixels(2. * outline.border_widths.top.0)
+            )
+        );
+        assert_eq!(
+            outline.border_widths,
+            Edges::all(ScaledPixels(4. * scale_factor))
+        );
+        assert_eq!(outline.corner_radii.top_left, ScaledPixels(0.));
+    }
+
+    #[gpui::test]
+    fn a_fractional_outline_offset_lands_on_device_pixels(cx: &mut TestAppContext) {
+        let (quads, scale_factor) = paint_quads(cx, || {
+            vec![
+                div()
+                    .absolute()
+                    .left(px(10.3))
+                    .top(px(10.7))
+                    .w(px(29.8))
+                    .h(px(20.1))
+                    .bg(white())
+                    .outline_width(px(1.4))
+                    .outline_offset(px(2.6))
+                    .outline_color(black()),
+            ]
+        });
+        let (background, outline) = (&quads[0], &quads[1]);
+        // The ring and the gap to the element are whole device pixels, measured from
+        // the element's snapped box, so the outline lines up with the element.
+        let gap =
+            background.bounds.origin.x.0 - outline.bounds.origin.x.0 - outline.border_widths.left.0;
+        assert_eq!(gap, gap.round());
+        assert_eq!(
+            outline.border_widths.top.0,
+            outline.border_widths.top.0.round()
+        );
+        // Snapping moves each of them by less than a device pixel.
+        assert!((gap - 2.6 * scale_factor).abs() <= 1.);
+        assert!((outline.border_widths.top.0 - 1.4 * scale_factor).abs() <= 1.);
+        assert_eq!(
+            outline.bounds.size.width.0,
+            background.bounds.size.width.0 + 2. * (gap + outline.border_widths.left.0)
+        );
+    }
+
+    #[gpui::test]
+    fn outlines_paint_only_when_visible(cx: &mut TestAppContext) {
+        fn count(cx: &mut TestAppContext, elements: fn() -> Vec<Div>) -> usize {
+            paint_quads(cx, elements).0.len()
+        }
+        fn square() -> Div {
+            div().size(px(20.))
+        }
+        // A width of zero, a missing color, or a transparent color paints nothing.
+        assert_eq!(count(cx, || vec![square().outline_color(black())]), 0);
+        assert_eq!(count(cx, || vec![square().outline_width(px(2.))]), 0);
+        assert_eq!(
+            count(cx, || vec![
+                square()
+                    .outline_width(px(2.))
+                    .outline_color(black().opacity(0.))
+            ]),
+            0
+        );
+        assert_eq!(
+            count(cx, || vec![
+                square().outline_width(px(0.)).outline_color(black())
+            ]),
+            0
+        );
+        // A visible ring is painted, as one quad or as the strips that carry it.
+        assert!(
+            count(cx, || vec![
+                square().outline_width(px(2.)).outline_color(black())
+            ]) > 0
+        );
+    }
+
+    #[gpui::test]
+    fn outlines_paint_above_children_and_escape_their_own_overflow(cx: &mut TestAppContext) {
+        // Too small for the ring to have an interior, so it paints as a single quad.
+        let (quads, scale_factor) = paint_quads(cx, || {
+            vec![
+                div()
+                    .size(px(1.))
+                    .overflow_hidden()
+                    .bg(white())
+                    .outline_width(px(4.))
+                    .outline_color(black())
+                    .child(div().size(px(1.)).bg(white())),
+            ]
+        });
+        let (background, child) = (&quads[0], &quads[1]);
+        // The outline is the quad painted with the outline's color, and it comes last.
+        assert_eq!(quads.len(), 3);
+        let outline = quads
+            .last()
+            .filter(|quad| quad.border_color == black())
+            .expect("the outline paints last");
+        assert_eq!(
+            outline.border_widths,
+            Edges::all(ScaledPixels(4. * scale_factor))
+        );
+        assert!(outline.order > child.order);
+        assert!(outline.order > background.order);
+        // The child is held to the element's overflow mask. The outline, which
+        // reaches outside the box, keeps the mask of the element's own background.
+        assert!(child.content_mask.bounds.size.width <= background.bounds.size.width);
+        assert_eq!(outline.content_mask, background.content_mask);
+        assert!(outline.bounds.size.width > child.bounds.size.width);
+    }
+
+    #[gpui::test]
+    fn ancestors_clip_outlines(cx: &mut TestAppContext) {
+        let (quads, _) = paint_quads(cx, || {
+            vec![
+                div().size(px(1.)).overflow_hidden().child(
+                    div()
+                        .size(px(1.))
+                        .bg(white())
+                        .outline_width(px(4.))
+                        .outline_color(black()),
+                ),
+            ]
+        });
+        let (background, outline) = (&quads[0], &quads[1]);
+        // The ancestor's mask carries over, so the ring is cut off at its edge.
+        assert_eq!(outline.content_mask, background.content_mask);
+        assert!(outline.bounds.size.width > outline.content_mask.bounds.size.width);
+    }
+
+    #[gpui::test]
+    fn outlines_follow_the_element_opacity(cx: &mut TestAppContext) {
+        let (quads, _) = paint_quads(cx, || {
+            vec![
+                div()
+                    .size(px(20.))
+                    .opacity(0.5)
+                    .outline_width(px(2.))
+                    .outline_color(black()),
+            ]
+        });
+        assert_eq!(quads[0].border_color, black().opacity(0.5));
     }
 
     struct OpensWindowOnPaint {

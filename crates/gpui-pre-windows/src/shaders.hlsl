@@ -61,10 +61,16 @@ struct Background {
     // 0u is sRGB linear color
     // 1u is Oklab color
     uint color_space;
-    Hsla solid;
+    // The four components of the solid color as float bits. A linear gradient leaves the
+    // solid color unused, so its third and fourth stops are packed here instead: each
+    // one's color as RGBA8, then its position's float bits. Words rather than floats,
+    // because loading packed integers as floats can produce signaling NaN patterns that a
+    // GPU is allowed to alter.
+    uint solid_or_stops[4];
     float gradient_angle_or_pattern_height;
     LinearColorStop colors[2];
-    uint pad;
+    // How many stops a linear gradient has, from 2 to 4.
+    uint stop_count;
 };
 
 struct GradientColor {
@@ -369,24 +375,94 @@ float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
     return quad_sdf_impl(corner_center_to_point, corner_radius);
 }
 
-GradientColor prepare_gradient_color(uint tag, uint color_space, Hsla solid, LinearColorStop colors[2]) {
+// The solid slot's four words, as a vector.
+uint4 solid_words(Background background) {
+    return uint4(background.solid_or_stops[0], background.solid_or_stops[1],
+                 background.solid_or_stops[2], background.solid_or_stops[3]);
+}
+
+// Brings a stop into the color space that gradients of this background mix in, with its
+// alpha multiplied in, as CSS mixes stops, so that see-through ones add no color. Only
+// the stops a pixel actually blends between pay for it.
+float4 encode_stop_color(uint color_space, float4 color) {
+    if (color_space == 1) {
+        // Oklab
+        color = srgb_to_oklab(color);
+    }
+    return float4(color.rgb * color.a, color.a);
+}
+
+// A stop past the second, unpacked from the word it shares with its position.
+float4 packed_stop_color(uint word) {
+    return float4(float(word & 0xffu), float((word >> 8u) & 0xffu),
+                  float((word >> 16u) & 0xffu), float(word >> 24u)) / 255.0;
+}
+
+GradientColor prepare_gradient_color(uint tag, uint color_space, uint4 solid, Hsla color0,
+                                     Hsla color1) {
     GradientColor output;
     if (tag == 0 || tag == 2 || tag == 3) {
-        output.solid = hsla_to_rgba(solid);
+        // The solid slot holds the color's four components as float bits.
+        float4 color = asfloat(solid);
+        Hsla solid_hsla = { color.x, color.y, color.z, color.w };
+        output.solid = hsla_to_rgba(solid_hsla);
     } else if (tag == 1) {
-        output.color0 = hsla_to_rgba(colors[0].color);
-        output.color1 = hsla_to_rgba(colors[1].color);
-
         // Prepare color space in vertex for avoid conversion
         // in fragment shader for performance reasons
-        if (color_space == 1) {
-            // Oklab
-            output.color0 = srgb_to_oklab(output.color0);
-            output.color1 = srgb_to_oklab(output.color1);
-        }
+        output.color0 = encode_stop_color(color_space, hsla_to_rgba(color0));
+        output.color1 = encode_stop_color(color_space, hsla_to_rgba(color1));
     }
 
     return output;
+}
+
+// Position of `t` between two neighboring stops: 0 at `low`, 1 at `high`, and a
+// hard edge when both stops share a position. A later stop wins at its own position.
+float gradient_edge(float t, float low, float high) {
+    if (t >= high) {
+        return 1.0;
+    }
+    if (t <= low) {
+        return 0.0;
+    }
+    return (t - low) / (high - low);
+}
+
+// The gradient's color at `t`, a position along the gradient line, mixed in the
+// background's color space. `color0` and `color1` are the first two stops, already
+// prepared by the vertex stage. The stops past the second are unpacked here, only when a
+// pixel needs them.
+float4 gradient_stops_color(Background background, float t, float4 color0, float4 color1) {
+    float p0 = background.colors[0].percentage;
+    float p1 = background.colors[1].percentage;
+    if (background.stop_count <= 2) {
+        return lerp(color0, color1, gradient_edge(t, p0, p1));
+    }
+
+    if (t < p0) {
+        return color0;
+    }
+    if (t < p1) {
+        return lerp(color0, color1, gradient_edge(t, p0, p1));
+    }
+
+    float p2 = asfloat(background.solid_or_stops[1]);
+    float p3 = asfloat(background.solid_or_stops[3]);
+    bool past_third = background.stop_count > 3 && t >= p2;
+    float4 color3 = float4(0.0, 0.0, 0.0, 0.0);
+    if (past_third) {
+        color3 = encode_stop_color(background.color_space,
+            packed_stop_color(background.solid_or_stops[2]));
+        if (t >= p3) {
+            return color3;
+        }
+    }
+    float4 color2 = encode_stop_color(background.color_space,
+        packed_stop_color(background.solid_or_stops[0]));
+    if (past_third) {
+        return lerp(color2, color3, gradient_edge(t, p2, p3));
+    }
+    return lerp(color1, color2, gradient_edge(t, p1, p2));
 }
 
 float2x2 rotate2d(float angle) {
@@ -411,40 +487,20 @@ float4 gradient_color(Background background,
             float radians = (fmod(gradient_angle, 360.0) - 90.0) * (M_PI_F / 180.0);
             float2 direction = float2(cos(radians), sin(radians));
 
-            // Expand the short side to be the same as the long side
-            if (bounds.size.x > bounds.size.y) {
-                direction.y *= bounds.size.y / bounds.size.x;
-            } else {
-                direction.x *=  bounds.size.x / bounds.size.y;
-            }
+            // Position along the gradient line, from 0 to 1.
+            // The line is just long enough for its ends to reach the box's corners, as in CSS.
+            float2 center = bounds.origin + bounds.size * 0.5;
+            float t = dot(position - center, direction) / dot(bounds.size, abs(direction)) + 0.5;
 
-            // Get the t value for the linear gradient with the color stop percentages.
-            float2 half_size = bounds.size * 0.5;
-            float2 center = bounds.origin + half_size;
-            float2 center_to_point = position - center;
-            float t = dot(center_to_point, direction) / length(direction);
-            // Check the direct to determine the use x or y
-            if (abs(direction.x) > abs(direction.y)) {
-                t = (t + half_size.x) / bounds.size.x;
-            } else {
-                t = (t + half_size.y) / bounds.size.y;
-            }
-
-            // Adjust t based on the stop percentages
-            t = (t - background.colors[0].percentage)
-                / (background.colors[1].percentage
-                - background.colors[0].percentage);
-            t = clamp(t, 0.0, 1.0);
-
+            float4 mixed = gradient_stops_color(background, t, color0, color1);
+            mixed.rgb /= max(mixed.a, 1e-6);
             switch (background.color_space) {
                 case 0:
-                    color = lerp(color0, color1, t);
+                    color = mixed;
                     break;
-                case 1: {
-                    float4 oklab_color = lerp(color0, color1, t);
-                    color = oklab_to_srgb(oklab_color);
+                case 1:
+                    color = oklab_to_srgb(mixed);
                     break;
-                }
             }
 
             // Dither to reduce banding in gradients (especially dark/alpha).
@@ -594,8 +650,9 @@ QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_I
     GradientColor gradient = prepare_gradient_color(
         quad.background.tag,
         quad.background.color_space,
-        quad.background.solid,
-        quad.background.colors
+        solid_words(quad.background),
+        quad.background.colors[0].color,
+        quad.background.colors[1].color
     );
     float4 clip_distance = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
     float4 border_color = hsla_to_rgba(quad.border_color);
@@ -1084,7 +1141,8 @@ float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
     }
 
     GradientColor gradient = prepare_gradient_color(
-        background.tag, background.color_space, background.solid, background.colors);
+        background.tag, background.color_space, solid_words(background),
+        background.colors[0].color, background.colors[1].color);
 
     float4 color = gradient_color(background, input.position.xy, bounds,
         gradient.solid, gradient.color0, gradient.color1);
@@ -1364,13 +1422,17 @@ struct QuadTransformedVertexOutput {
     nointerpolation float4 background_solid: TEXCOORD2;
     nointerpolation float4 background_color0: TEXCOORD3;
     nointerpolation float4 background_color1: TEXCOORD4;
-    // Style data as plain floats: no buffer reload and no integer varyings
-    // in the fragment stage.
+    // Style data as plain floats, so the fragment stage does not reload the
+    // buffer. Only the packed gradient stops stay integers.
     nointerpolation float4 quad_bounds: TEXCOORD5;
     nointerpolation float4 corner_radii: TEXCOORD6;
     nointerpolation float4 border_widths: TEXCOORD7;
     nointerpolation float4 bg_params: TEXCOORD8;
     nointerpolation float4 bg_clip: TEXCOORD9;
+    // The background's solid slot, which carries a gradient's third and fourth stops
+    // as packed words.
+    nointerpolation uint4 bg_stops: TEXCOORD10;
+    nointerpolation uint bg_stop_count: TEXCOORD11;
 };
 
 // Keep these inputs in the same order as the vertex outputs, including the
@@ -1388,6 +1450,8 @@ struct QuadTransformedFragmentInput {
     nointerpolation float4 border_widths: TEXCOORD7;
     nointerpolation float4 bg_params: TEXCOORD8;
     nointerpolation float4 bg_clip: TEXCOORD9;
+    nointerpolation uint4 bg_stops: TEXCOORD10;
+    nointerpolation uint bg_stop_count: TEXCOORD11;
 };
 
 QuadTransformedVertexOutput quad_transformed_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
@@ -1401,8 +1465,9 @@ QuadTransformedVertexOutput quad_transformed_vertex(uint vertex_id: SV_VertexID,
     GradientColor gradient = prepare_gradient_color(
         quad.background.tag,
         quad.background.color_space,
-        quad.background.solid,
-        quad.background.colors
+        solid_words(quad.background),
+        quad.background.colors[0].color,
+        quad.background.colors[1].color
     );
 
     QuadTransformedVertexOutput output;
@@ -1426,6 +1491,8 @@ QuadTransformedVertexOutput quad_transformed_vertex(uint vertex_id: SV_VertexID,
     output.bg_clip = float4(
         quad.background.colors[0].percentage, quad.background.colors[1].percentage,
         float(spatial.clip_start), float(spatial.clip_count));
+    output.bg_stops = solid_words(quad.background);
+    output.bg_stop_count = quad.background.stop_count;
     return output;
 }
 
@@ -1435,8 +1502,8 @@ float4 quad_transformed_fragment(QuadTransformedFragmentInput input): SV_Target 
     if (!inside_ancestor_clips(input.position.xy, clip_start, clip_count)) {
         discard;
     }
-    // Rebuild the element from float varyings: no buffer reload and no
-    // integer varyings in this stage. Hsla fields below are unread (rgba
+    // Rebuild the element from the varyings instead of reloading the
+    // buffer. Hsla fields below are unread (rgba
     // arrives separately); percentages drive the gradient dispatch.
     Quad quad;
     quad.order = 0;
@@ -1447,13 +1514,16 @@ float4 quad_transformed_fragment(QuadTransformedFragmentInput input): SV_Target 
     Hsla unused_hsla = { 0.0, 0.0, 0.0, 0.0 };
     quad.background.tag = (uint)input.bg_params.x;
     quad.background.color_space = (uint)input.bg_params.y;
-    quad.background.solid = unused_hsla;
     quad.background.gradient_angle_or_pattern_height = input.bg_params.z;
     quad.background.colors[0].color = unused_hsla;
     quad.background.colors[0].percentage = input.bg_clip.x;
     quad.background.colors[1].color = unused_hsla;
     quad.background.colors[1].percentage = input.bg_clip.y;
-    quad.background.pad = 0;
+    quad.background.solid_or_stops[0] = input.bg_stops.x;
+    quad.background.solid_or_stops[1] = input.bg_stops.y;
+    quad.background.solid_or_stops[2] = input.bg_stops.z;
+    quad.background.solid_or_stops[3] = input.bg_stops.w;
+    quad.background.stop_count = input.bg_stop_count;
     quad.border_color = unused_hsla;
     quad.corner_radii.top_left = input.corner_radii.x;
     quad.corner_radii.top_right = input.corner_radii.y;

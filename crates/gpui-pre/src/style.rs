@@ -291,6 +291,16 @@ pub struct Style {
     /// Box shadow of the element
     pub box_shadow: Vec<BoxShadow>,
 
+    /// How thick the element's outline is. An outline takes no layout space.
+    pub outline_width: AbsoluteLength,
+
+    /// The color of the element's outline. No outline is painted without one.
+    pub outline_color: Option<Hsla>,
+
+    /// How far the element's outline sits from its border box. A negative value moves
+    /// the outline inside the element.
+    pub outline_offset: AbsoluteLength,
+
     /// The text style of this element
     #[refineable]
     pub text: TextStyleRefinement,
@@ -684,7 +694,8 @@ impl Style {
         }
     }
 
-    /// Paints the background of an element styled with this style.
+    /// Paints the background of an element styled with this style, then its children
+    /// through `continuation`, then its border and outline.
     pub fn paint(
         &self,
         bounds: Bounds<Pixels>,
@@ -760,6 +771,19 @@ impl Style {
             ));
         }
 
+        // The outline goes on top of everything the element paints, including its
+        // children. It is drawn here rather than inside `continuation` so that the
+        // element's own `overflow` mask does not clip it.
+        if let Some(color) = self.outline_color {
+            window.paint_outline(
+                bounds,
+                corner_radii,
+                self.outline_width.to_pixels(rem_size),
+                color,
+                self.outline_offset.to_pixels(rem_size),
+            );
+        }
+
         #[cfg(debug_assertions)]
         if self.debug_below {
             cx.remove_global::<DebugBelow>();
@@ -811,6 +835,9 @@ impl Default for Style {
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
+            outline_width: AbsoluteLength::default(),
+            outline_color: None,
+            outline_offset: AbsoluteLength::default(),
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,

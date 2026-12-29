@@ -139,10 +139,16 @@ struct Background {
     // 0u is sRGB linear color
     // 1u is Oklab color
     color_space: u32,
-    solid: Hsla,
+    // The four components of the solid color as float bits. A linear gradient leaves the
+    // solid color unused, so its third and fourth stops are packed here instead: each
+    // one's color as RGBA8, then its position's float bits. Words rather than floats,
+    // because loading packed integers as floats can produce signaling NaN patterns that a
+    // GPU is allowed to alter.
+    solid_or_stops: array<u32, 4>,
     gradient_angle_or_pattern_height: f32,
     colors: array<LinearColorStop, 2>,
-    pad: u32,
+    // How many stops a linear gradient has, from 2 to 4.
+    stop_count: u32,
 }
 
 struct AtlasTextureId {
@@ -428,31 +434,99 @@ struct GradientColor {
     color1: vec4<f32>,
 }
 
-fn prepare_gradient_color(tag: u32, color_space: u32,
-    solid: Hsla, colors: array<LinearColorStop, 2>) -> GradientColor {
+// The solid slot's four words, as a vector.
+fn solid_words(background: Background) -> vec4<u32> {
+    return vec4<u32>(background.solid_or_stops[0], background.solid_or_stops[1],
+        background.solid_or_stops[2], background.solid_or_stops[3]);
+}
+
+// Brings a stop into the color space that gradients of this background mix in, with its
+// alpha multiplied in, as CSS mixes stops, so that see-through ones add no color. Only
+// the stops a pixel actually blends between pay for it.
+fn encode_stop_color(color_space: u32, color: vec4<f32>) -> vec4<f32> {
+    var encoded = color;
+    if (color_space == 0u) {
+        // sRGB
+        encoded = linear_to_srgba(color);
+    } else if (color_space == 1u) {
+        // Oklab
+        encoded = linear_srgb_to_oklab(color);
+    }
+    return vec4<f32>(encoded.rgb * encoded.a, encoded.a);
+}
+
+// A stop past the second, unpacked from the word it shares with its position.
+fn packed_stop_color(word: u32) -> vec4<f32> {
+    return vec4<f32>(f32(word & 0xffu), f32((word >> 8u) & 0xffu),
+        f32((word >> 16u) & 0xffu), f32(word >> 24u)) / 255.0;
+}
+
+fn prepare_gradient_color(tag: u32, color_space: u32, solid: vec4<u32>, color0: Hsla,
+    color1: Hsla) -> GradientColor {
     var result = GradientColor();
 
     if (tag == 0u || tag == 2u || tag == 3u) {
-        result.solid = hsla_to_rgba(solid);
+        // The solid slot holds the color's four components as float bits.
+        let color = bitcast<vec4<f32>>(solid);
+        result.solid = hsla_to_rgba(Hsla(color.x, color.y, color.z, color.w));
     } else if (tag == 1u) {
-        // The hsla_to_rgba is returns a linear sRGB color
-        result.color0 = hsla_to_rgba(colors[0].color);
-        result.color1 = hsla_to_rgba(colors[1].color);
-
         // Prepare color space in vertex for avoid conversion
         // in fragment shader for performance reasons
-        if (color_space == 0u) {
-            // sRGB
-            result.color0 = linear_to_srgba(result.color0);
-            result.color1 = linear_to_srgba(result.color1);
-        } else if (color_space == 1u) {
-            // Oklab
-            result.color0 = linear_srgb_to_oklab(result.color0);
-            result.color1 = linear_srgb_to_oklab(result.color1);
-        }
+        result.color0 = encode_stop_color(color_space, hsla_to_rgba(color0));
+        result.color1 = encode_stop_color(color_space, hsla_to_rgba(color1));
     }
 
     return result;
+}
+
+// Position of `t` between two neighboring stops: 0 at `low`, 1 at `high`, and a
+// hard edge when both stops share a position. A later stop wins at its own position.
+fn gradient_edge(t: f32, low: f32, high: f32) -> f32 {
+    if (t >= high) {
+        return 1.0;
+    }
+    if (t <= low) {
+        return 0.0;
+    }
+    return (t - low) / (high - low);
+}
+
+// The gradient's color at `t`, a position along the gradient line, mixed in the
+// background's color space. `color0` and `color1` are the first two stops, already
+// prepared by the vertex stage. The stops past the second are unpacked here, only when
+// a pixel needs them.
+fn gradient_stops_color(background: Background, t: f32, color0: vec4<f32>,
+    color1: vec4<f32>) -> vec4<f32> {
+    let p0 = background.colors[0].percentage;
+    let p1 = background.colors[1].percentage;
+    if (background.stop_count <= 2u) {
+        return mix(color0, color1, gradient_edge(t, p0, p1));
+    }
+
+    if (t < p0) {
+        return color0;
+    }
+    if (t < p1) {
+        return mix(color0, color1, gradient_edge(t, p0, p1));
+    }
+
+    let p2 = bitcast<f32>(background.solid_or_stops[1]);
+    let p3 = bitcast<f32>(background.solid_or_stops[3]);
+    let past_third = background.stop_count > 3u && t >= p2;
+    var color3 = vec4<f32>(0.0);
+    if (past_third) {
+        color3 = encode_stop_color(background.color_space,
+            packed_stop_color(background.solid_or_stops[2]));
+        if (t >= p3) {
+            return color3;
+        }
+    }
+    let color2 = encode_stop_color(background.color_space,
+        packed_stop_color(background.solid_or_stops[0]));
+    if (past_third) {
+        return mix(color2, color3, gradient_edge(t, p2, p3));
+    }
+    return mix(color1, color2, gradient_edge(t, p1, p2));
 }
 
 fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
@@ -468,40 +542,21 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
             // -90 degrees to match the CSS gradient angle.
             let angle = background.gradient_angle_or_pattern_height;
             let radians = (angle % 360.0 - 90.0) * M_PI_F / 180.0;
-            var direction = vec2<f32>(cos(radians), sin(radians));
-            let stop0_percentage = background.colors[0].percentage;
-            let stop1_percentage = background.colors[1].percentage;
+            let direction = vec2<f32>(cos(radians), sin(radians));
 
-            // Expand the short side to be the same as the long side
-            if (bounds.size.x > bounds.size.y) {
-                direction.y *= bounds.size.y / bounds.size.x;
-            } else {
-                direction.x *= bounds.size.x / bounds.size.y;
-            }
+            // Position along the gradient line, from 0 to 1.
+            // The line is just long enough for its ends to reach the box's corners, as in CSS.
+            let center = bounds.origin + bounds.size / 2.0;
+            let t = dot(position - center, direction) / dot(bounds.size, abs(direction)) + 0.5;
 
-            // Get the t value for the linear gradient with the color stop percentages.
-            let half_size = bounds.size / 2.0;
-            let center = bounds.origin + half_size;
-            let center_to_point = position - center;
-            var t = dot(center_to_point, direction) / length(direction);
-            // Check the direct to determine the use x or y
-            if (abs(direction.x) > abs(direction.y)) {
-                t = (t + half_size.x) / bounds.size.x;
-            } else {
-                t = (t + half_size.y) / bounds.size.y;
-            }
-
-            // Adjust t based on the stop percentages
-            t = (t - stop0_percentage) / (stop1_percentage - stop0_percentage);
-            t = clamp(t, 0.0, 1.0);
-
+            let premultiplied = gradient_stops_color(background, t, color0, color1);
+            let mixed = vec4<f32>(premultiplied.rgb / max(premultiplied.a, 1e-6), premultiplied.a);
             switch (background.color_space) {
                 default: {
-                    background_color = srgba_to_linear(mix(color0, color1, t));
+                    background_color = srgba_to_linear(mixed);
                 }
                 case 1u: {
-                    let oklab_color = mix(color0, color1, t);
-                    background_color = oklab_to_linear_srgb(oklab_color);
+                    background_color = oklab_to_linear_srgb(mixed);
                 }
             }
         }
@@ -576,8 +631,9 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let gradient = prepare_gradient_color(
         quad.background.tag,
         quad.background.color_space,
-        quad.background.solid,
-        quad.background.colors
+        solid_words(quad.background),
+        quad.background.colors[0].color,
+        quad.background.colors[1].color
     );
     out.background_solid = gradient.solid;
     out.background_color0 = gradient.color0;
@@ -1151,8 +1207,9 @@ fn path_rasterization_fragment_impl(
     let prepared_gradient = prepare_gradient_color(
         background.tag,
         background.color_space,
-        background.solid,
-        background.colors,
+        solid_words(background),
+        background.colors[0].color,
+        background.colors[1].color,
     );
     let color = gradient_color(background, local_position, bounds,
         prepared_gradient.solid, prepared_gradient.color0, prepared_gradient.color1);
@@ -1399,8 +1456,9 @@ fn vs_quad_transformed(@builtin(vertex_index) vertex_id: u32, @builtin(instance_
     let gradient = prepare_gradient_color(
         quad.background.tag,
         quad.background.color_space,
-        quad.background.solid,
-        quad.background.colors
+        solid_words(quad.background),
+        quad.background.colors[0].color,
+        quad.background.colors[1].color
     );
     out.background_solid = gradient.solid;
     out.background_color0 = gradient.color0;

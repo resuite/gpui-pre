@@ -64,7 +64,8 @@ float blur_along_x(float x, float y, float sigma, float corner,
                    float2 half_size);
 float4 over(float4 below, float4 above);
 float radians(float degrees);
-float4 fill_color(Background background, float2 position, Bounds_ScaledPixels bounds,
+uint4 solid_words(GpuBackground background);
+float4 fill_color(GpuBackground background, float2 position, Bounds_ScaledPixels bounds,
   float4 solid_color, float4 color0, float4 color1);
 
 struct GradientColor {
@@ -72,7 +73,8 @@ struct GradientColor {
   float4 color0;
   float4 color1;
 };
-GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid, Hsla color0, Hsla color1);
+GradientColor prepare_fill_color(uint tag, uint color_space, uint4 solid, Hsla color0,
+                                 Hsla color1);
 
 struct QuadVertexOutput {
   uint quad_id [[flat]];
@@ -112,7 +114,7 @@ vertex QuadVertexOutput quad_vertex(uint unit_vertex_id [[vertex_id]],
   GradientColor gradient = prepare_fill_color(
     quad.background.tag,
     quad.background.color_space,
-    quad.background.solid,
+    solid_words(quad.background),
     quad.background.colors[0].color,
     quad.background.colors[1].color
   );
@@ -823,7 +825,7 @@ float4 path_rasterization_fragment_impl(
   float2 dx = dfdx(st_position);
   float2 dy = dfdy(st_position);
 
-  Background background = v.color;
+  GpuBackground background = v.color;
   Bounds_ScaledPixels path_bounds = v.bounds;
   float alpha;
   if (length(float2(dx.x, dy.x)) < 0.001) {
@@ -841,7 +843,7 @@ float4 path_rasterization_fragment_impl(
   GradientColor gradient_color = prepare_fill_color(
     background.tag,
     background.color_space,
-    background.solid,
+    solid_words(background),
     background.colors[0].color,
     background.colors[1].color
   );
@@ -1001,7 +1003,7 @@ vertex QuadTransformedVertexOutput quad_vertex_transformed(uint unit_vertex_id [
   GradientColor gradient = prepare_fill_color(
     quad.background.tag,
     quad.background.color_space,
-    quad.background.solid,
+    solid_words(quad.background),
     quad.background.colors[0].color,
     quad.background.colors[1].color
   );
@@ -1650,25 +1652,97 @@ float4 over(float4 below, float4 above) {
   return result;
 }
 
-GradientColor prepare_fill_color(uint tag, uint color_space, Hsla solid,
-                                     Hsla color0, Hsla color1) {
+// The solid slot's four words, as a vector.
+uint4 solid_words(GpuBackground background) {
+  return uint4(background.solid_or_stops[0], background.solid_or_stops[1],
+               background.solid_or_stops[2], background.solid_or_stops[3]);
+}
+
+// Brings a stop into the color space that gradients of this background mix in, with its
+// alpha multiplied in, as CSS mixes stops, so that see-through ones add no color. Only
+// the stops a pixel actually blends between pay for it.
+float4 encode_stop_color(uint color_space, float4 color) {
+  if (color_space == 1) {
+    // Oklab
+    color = srgb_to_oklab(color);
+  }
+  return float4(color.rgb * color.a, color.a);
+}
+
+// A stop past the second, unpacked from the word it shares with its position.
+float4 packed_stop_color(uint word) {
+  return float4(float(word & 0xffu), float((word >> 8u) & 0xffu),
+                float((word >> 16u) & 0xffu), float(word >> 24u)) / 255.0;
+}
+
+GradientColor prepare_fill_color(uint tag, uint color_space, uint4 solid,
+                                 Hsla color0, Hsla color1) {
   GradientColor out;
   if (tag == 0 || tag == 2 || tag == 3) {
-    out.solid = hsla_to_rgba(solid);
+    // The solid slot holds the color's four components as float bits.
+    float4 words = as_type<float4>(solid);
+    Hsla solid_color;
+    solid_color.h = words.x;
+    solid_color.s = words.y;
+    solid_color.l = words.z;
+    solid_color.a = words.w;
+    out.solid = hsla_to_rgba(solid_color);
   } else if (tag == 1) {
-    out.color0 = hsla_to_rgba(color0);
-    out.color1 = hsla_to_rgba(color1);
-
     // Prepare color space in vertex for avoid conversion
     // in fragment shader for performance reasons
-    if (color_space == 1) {
-      // Oklab
-      out.color0 = srgb_to_oklab(out.color0);
-      out.color1 = srgb_to_oklab(out.color1);
-    }
+    out.color0 = encode_stop_color(color_space, hsla_to_rgba(color0));
+    out.color1 = encode_stop_color(color_space, hsla_to_rgba(color1));
   }
 
   return out;
+}
+
+// Position of `t` between two neighboring stops: 0 at `low`, 1 at `high`, and a
+// hard edge when both stops share a position. A later stop wins at its own position.
+float gradient_edge(float t, float low, float high) {
+  if (t >= high) {
+    return 1.0;
+  }
+  if (t <= low) {
+    return 0.0;
+  }
+  return (t - low) / (high - low);
+}
+
+// The gradient's color at `t`, a position along the gradient line, mixed in the
+// background's color space. `color0` and `color1` are the first two stops,
+// already prepared by the vertex stage. The stops past the second are unpacked
+// here, only when a pixel needs them.
+float4 gradient_stops_color(GpuBackground background, float t, float4 color0,
+                            float4 color1) {
+  float p0 = background.colors[0].percentage;
+  float p1 = background.colors[1].percentage;
+  if (background.stop_count <= 2) {
+    return mix(color0, color1, gradient_edge(t, p0, p1));
+  }
+
+  if (t < p0) {
+    return color0;
+  }
+  if (t < p1) {
+    return mix(color0, color1, gradient_edge(t, p0, p1));
+  }
+
+  float p2 = as_type<float>(background.solid_or_stops[1]);
+  float p3 = as_type<float>(background.solid_or_stops[3]);
+  bool past_third = background.stop_count > 3 && t >= p2;
+  float4 color3 = float4(0.0);
+  if (past_third) {
+    color3 = encode_stop_color(background.color_space,
+        packed_stop_color(background.solid_or_stops[2]));
+    if (t >= p3) {
+      return color3;
+    }
+  }
+  float4 color2 = encode_stop_color(background.color_space,
+      packed_stop_color(background.solid_or_stops[0]));
+  return past_third ? mix(color2, color3, gradient_edge(t, p2, p3))
+                    : mix(color1, color2, gradient_edge(t, p1, p2));
 }
 
 float2x2 rotate2d(float angle) {
@@ -1677,7 +1751,7 @@ float2x2 rotate2d(float angle) {
     return float2x2(c, -s, s, c);
 }
 
-float4 fill_color(Background background,
+float4 fill_color(GpuBackground background,
                       float2 position,
                       Bounds_ScaledPixels bounds,
                       float4 solid_color, float4 color0, float4 color1) {
@@ -1693,40 +1767,21 @@ float4 fill_color(Background background,
       float radians = (fmod(gradient_angle, 360.0) - 90.0) * (M_PI_F / 180.0);
       float2 direction = float2(cos(radians), sin(radians));
 
-      // Expand the short side to be the same as the long side
-      if (bounds.size.width > bounds.size.height) {
-          direction.y *= bounds.size.height / bounds.size.width;
-      } else {
-          direction.x *=  bounds.size.width / bounds.size.height;
-      }
+      // Position along the gradient line, from 0 to 1.
+      // The line is just long enough for its ends to reach the box's corners, as in CSS.
+      float2 size = float2(bounds.size.width, bounds.size.height);
+      float2 center = float2(bounds.origin.x, bounds.origin.y) + size / 2.;
+      float t = dot(position - center, direction) / dot(size, abs(direction)) + 0.5;
 
-      // Get the t value for the linear gradient with the color stop percentages.
-      float2 half_size = float2(bounds.size.width, bounds.size.height) / 2.;
-      float2 center = float2(bounds.origin.x, bounds.origin.y) + half_size;
-      float2 center_to_point = position - center;
-      float t = dot(center_to_point, direction) / length(direction);
-      // Check the direction to determine whether to use x or y
-      if (abs(direction.x) > abs(direction.y)) {
-          t = (t + half_size.x) / bounds.size.width;
-      } else {
-          t = (t + half_size.y) / bounds.size.height;
-      }
-
-      // Adjust t based on the stop percentages
-      t = (t - background.colors[0].percentage)
-        / (background.colors[1].percentage
-        - background.colors[0].percentage);
-      t = clamp(t, 0.0, 1.0);
-
+      float4 mixed = gradient_stops_color(background, t, color0, color1);
+      mixed.rgb /= max(mixed.a, 1e-6);
       switch (background.color_space) {
         case 0:
-          color = mix(color0, color1, t);
+          color = mixed;
           break;
-        case 1: {
-          float4 oklab_color = mix(color0, color1, t);
-          color = oklab_to_srgb(oklab_color);
+        case 1:
+          color = oklab_to_srgb(mixed);
           break;
-        }
       }
 
       // Dither to reduce banding in gradients (especially dark/alpha).

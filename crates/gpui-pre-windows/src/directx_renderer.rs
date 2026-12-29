@@ -22,7 +22,7 @@ use windows::{
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
 use crate::gpu_types::{
     GpuMonochromeSprite, GpuPolychromeSprite, GpuQuad, GpuShadow, GpuSpatialState,
-    GpuTransformedClip, GpuUnderline,
+    GpuTransformedClip, GpuUnderline, PathRasterizationSprite,
 };
 use crate::*;
 use gpui::*;
@@ -846,6 +846,7 @@ impl DirectXRenderer {
         for path in paths {
             let matrix = scene.spatial_matrix(path.spatial_id);
             let transformed = !path.spatial_id.is_identity();
+            let color = GpuBackground::from(&path.color);
             vertices.extend(path.vertices.iter().map(|v| {
                 let xy_position = if transformed {
                     apply_scaled_matrix(&matrix, v.xy_position)
@@ -855,7 +856,7 @@ impl DirectXRenderer {
                 PathRasterizationSprite {
                     xy_position,
                     st_position: v.st_position,
-                    color: path.color,
+                    color,
                     bounds: if transformed {
                         matrix.transform_scaled_bounds(path.clipped_bounds())
                     } else {
@@ -1712,15 +1713,6 @@ impl<T> PipelineState<T> {
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct PathRasterizationSprite {
-    xy_position: Point<ScaledPixels>,
-    st_position: Point<f32>,
-    color: Background,
-    bounds: Bounds<ScaledPixels>,
 }
 
 #[derive(Clone, Copy)]

@@ -781,20 +781,27 @@ pub struct Background {
     pub(crate) color_space: ColorSpace,
     pub(crate) solid: Hsla,
     pub(crate) gradient_angle_or_pattern_height: f32,
-    pub(crate) colors: [LinearColorStop; 2],
-    /// Padding for alignment for repr(C) layout.
-    pad: u32,
+    /// The gradient's color stops. A gradient uses the first `stop_count` of them.
+    pub(crate) colors: [LinearColorStop; 4],
+    /// How many of `colors` a linear gradient uses, from 2 to 4.
+    pub(crate) stop_count: u32,
 }
 
 impl std::fmt::Debug for Background {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.tag {
             BackgroundTag::Solid => write!(f, "Solid({:?})", self.solid),
-            BackgroundTag::LinearGradient => write!(
-                f,
-                "LinearGradient({}, {:?}, {:?})",
-                self.gradient_angle_or_pattern_height, self.colors[0], self.colors[1]
-            ),
+            BackgroundTag::LinearGradient => {
+                write!(
+                    f,
+                    "LinearGradient({}",
+                    self.gradient_angle_or_pattern_height
+                )?;
+                for stop in self.stops() {
+                    write!(f, ", {:?}", stop)?;
+                }
+                write!(f, ")")
+            }
             BackgroundTag::PatternSlash => write!(
                 f,
                 "PatternSlash({:?}, {})",
@@ -817,8 +824,8 @@ impl Default for Background {
             solid: Hsla::default(),
             color_space: ColorSpace::default(),
             gradient_angle_or_pattern_height: 0.0,
-            colors: [LinearColorStop::default(), LinearColorStop::default()],
-            pad: 0,
+            colors: [LinearColorStop::default(); 4],
+            stop_count: 0,
         }
     }
 }
@@ -867,12 +874,50 @@ pub fn linear_gradient(
     from: impl Into<LinearColorStop>,
     to: impl Into<LinearColorStop>,
 ) -> Background {
-    Background {
+    let (from, to) = (from.into(), to.into());
+    // CSS moves a stop that sits before an earlier one up to that position, which would
+    // flatten these two stops into one color. Those two stops make the same picture
+    // reversed, and that is the smooth gradient callers already got.
+    if from.percentage > to.percentage {
+        linear_gradient_stops(angle, &[to, from])
+    } else {
+        linear_gradient_stops(angle, &[from, to])
+    }
+}
+
+/// Creates a LinearGradient background color with two to four color stops.
+///
+/// A stop placed before an earlier one moves up to that earlier position, as in CSS. Before
+/// the first stop the gradient shows the first stop's color, and after the last stop the last
+/// stop's color. Stops that end up sharing a position make a hard edge, with the later stop's
+/// color winning at that exact position.
+///
+/// `angle` and the percentages mean the same as in [`linear_gradient`].
+///
+/// # Panics
+///
+/// Panics if there are fewer than two or more than four stops.
+pub fn linear_gradient_stops(angle: f32, stops: &[LinearColorStop]) -> Background {
+    let count = stops.len();
+    assert!(
+        (2..=4).contains(&count),
+        "a linear gradient takes 2 to 4 color stops, but got {count}"
+    );
+    let mut background = Background {
         tag: BackgroundTag::LinearGradient,
         gradient_angle_or_pattern_height: angle,
-        colors: [from.into(), to.into()],
+        stop_count: count as u32,
         ..Default::default()
+    };
+    let mut position = f32::NEG_INFINITY;
+    for (slot, stop) in background.colors.iter_mut().zip(stops) {
+        position = position.max(stop.percentage);
+        *slot = LinearColorStop {
+            color: stop.color,
+            percentage: position,
+        };
     }
+    background
 }
 
 /// A color stop in a linear gradient.
@@ -925,14 +970,23 @@ impl Background {
         self
     }
 
+    /// The color stops of a linear gradient, in order. Empty for any other background.
+    pub fn stops(&self) -> &[LinearColorStop] {
+        if self.tag == BackgroundTag::LinearGradient {
+            // A deserialized count can be anything.
+            &self.colors[..self.colors.len().min(self.stop_count as usize)]
+        } else {
+            &[]
+        }
+    }
+
     /// Returns a new background color with the same hue, saturation, and lightness, but with a modified alpha value.
     pub fn opacity(&self, factor: f32) -> Self {
         let mut background = *self;
         background.solid = background.solid.opacity(factor);
-        background.colors = [
-            self.colors[0].opacity(factor),
-            self.colors[1].opacity(factor),
-        ];
+        if background.tag == BackgroundTag::LinearGradient {
+            background.colors = background.colors.map(|stop| stop.opacity(factor));
+        }
         background
     }
 
@@ -940,7 +994,7 @@ impl Background {
     pub fn is_transparent(&self) -> bool {
         match self.tag {
             BackgroundTag::Solid => self.solid.is_transparent(),
-            BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
+            BackgroundTag::LinearGradient => self.stops().iter().all(|c| c.color.is_transparent()),
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
         }
@@ -950,7 +1004,7 @@ impl Background {
     pub fn is_opaque(&self) -> bool {
         match self.tag {
             BackgroundTag::Solid => self.solid.is_opaque(),
-            BackgroundTag::LinearGradient => self.colors.iter().all(|stop| stop.color.is_opaque()),
+            BackgroundTag::LinearGradient => self.stops().iter().all(|stop| stop.color.is_opaque()),
             BackgroundTag::PatternSlash | BackgroundTag::Checkerboard => false,
         }
     }
@@ -974,6 +1028,62 @@ impl From<Rgba> for Background {
             ..Default::default()
         }
     }
+}
+
+/// A [`Background`] as the GPU records hold it, at the size they had before gradients could
+/// carry more than two stops.
+///
+/// A linear gradient leaves the `solid` slot unused, so its third and fourth stops ride in
+/// there instead: each one's color as packed RGBA8 followed by its position's float bits. The
+/// slot is a run of words rather than floats because loading packed integers as floats can
+/// produce signaling NaN patterns that a GPU is allowed to alter.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct GpuBackground {
+    pub(crate) tag: BackgroundTag,
+    pub(crate) color_space: ColorSpace,
+    /// The four `Hsla` components as float bits for a solid, pattern, or checkerboard
+    /// background; the packed third and fourth stops of a linear gradient otherwise.
+    pub(crate) solid_or_stops: [u32; 4],
+    pub(crate) gradient_angle_or_pattern_height: f32,
+    /// The first two stops, as the vertex stage has always read them.
+    pub(crate) colors: [LinearColorStop; 2],
+    /// How many stops a linear gradient has, from 2 to 4.
+    pub(crate) stop_count: u32,
+}
+
+impl From<&Background> for GpuBackground {
+    fn from(background: &Background) -> Self {
+        let mut gpu = GpuBackground {
+            tag: background.tag,
+            color_space: background.color_space,
+            solid_or_stops: [
+                background.solid.h.to_bits(),
+                background.solid.s.to_bits(),
+                background.solid.l.to_bits(),
+                background.solid.a.to_bits(),
+            ],
+            gradient_angle_or_pattern_height: background.gradient_angle_or_pattern_height,
+            colors: [background.colors[0], background.colors[1]],
+            stop_count: background.stop_count,
+        };
+        if background.tag == BackgroundTag::LinearGradient {
+            gpu.solid_or_stops = [0; 4];
+            let extra_stops = background.stops().iter().skip(2);
+            for (words, stop) in gpu.solid_or_stops.chunks_exact_mut(2).zip(extra_stops) {
+                words[0] = pack_rgba8(stop.color);
+                words[1] = stop.percentage.to_bits();
+            }
+        }
+        gpu
+    }
+}
+
+/// Packs a color into the RGBA8 word the shaders unpack for the stops past the second.
+fn pack_rgba8(color: Hsla) -> u32 {
+    let color = Rgba::from(color);
+    let byte = |value: f32| (value.clamp(0., 1.) * 255.).round() as u32;
+    byte(color.r) | (byte(color.g) << 8) | (byte(color.b) << 16) | (byte(color.a) << 24)
 }
 
 #[cfg(test)]
@@ -1050,6 +1160,118 @@ mod tests {
         assert_eq!(background.opacity(0.5).colors[1], to.opacity(0.5));
         assert!(!background.is_transparent());
         assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[test]
+    fn test_background_linear_gradient_stops() {
+        let stops = [
+            linear_color_stop(rgba(0xff0000ff), 0.0),
+            linear_color_stop(rgba(0x00ff00ff), 0.4),
+            linear_color_stop(rgba(0x0000ffff), 1.0),
+        ];
+        let background = linear_gradient_stops(45.0, &stops);
+        assert_eq!(background.tag, BackgroundTag::LinearGradient);
+        assert_eq!(background.stops(), &stops[..]);
+        assert_eq!(
+            background.opacity(0.5).stops(),
+            &stops.map(|stop| stop.opacity(0.5))[..]
+        );
+        // The unused fourth stop is left out of every decision.
+        assert!(background.is_opaque());
+        assert!(!background.is_transparent());
+        let faded = linear_gradient_stops(45.0, &[stops[0], stops[1].opacity(0.5), stops[2]]);
+        assert!(!faded.is_opaque());
+        assert!(!faded.is_transparent());
+        assert!(faded.opacity(0.0).is_transparent());
+
+        let debug = format!("{:?}", background);
+        assert!(debug.starts_with("LinearGradient(45"), "{debug}");
+        assert_eq!(debug.matches("LinearColorStop").count(), 3, "{debug}");
+    }
+
+    #[test]
+    fn test_background_stops_move_up_to_earlier_ones() {
+        let stops = [
+            linear_color_stop(rgba(0xff0000ff), 0.6),
+            linear_color_stop(rgba(0x00ff00ff), 0.2),
+            linear_color_stop(rgba(0x0000ffff), 0.9),
+            linear_color_stop(rgba(0xffffffff), 0.1),
+        ];
+        let background = linear_gradient_stops(0.0, &stops);
+        let positions = background
+            .stops()
+            .iter()
+            .map(|stop| stop.percentage)
+            .collect::<Vec<_>>();
+        // A stop placed before an earlier one moves up to that earlier position.
+        assert_eq!(positions, [0.6, 0.6, 0.9, 0.9]);
+        let colors = background
+            .stops()
+            .iter()
+            .map(|stop| stop.color)
+            .collect::<Vec<_>>();
+        assert_eq!(colors, stops.map(|stop| stop.color));
+    }
+
+    #[test]
+    fn test_two_stop_gradient_keeps_the_reversed_order() {
+        let red = linear_color_stop(rgba(0xff0000ff), 1.0);
+        let blue = linear_color_stop(rgba(0x0000ffff), 0.0);
+        let reversed = linear_gradient(0.0, red, blue);
+        // Swapping the stops draws the same smooth gradient, rather than a solid color.
+        assert_eq!(reversed, linear_gradient(0.0, blue, red));
+        assert_eq!(reversed.stops()[0].color, blue.color);
+        assert_eq!(reversed.stops()[0].percentage, 0.0);
+        assert_eq!(reversed.stops()[1].color, red.color);
+        assert_eq!(reversed.stops()[1].percentage, 1.0);
+    }
+
+    #[test]
+    fn test_gpu_background_packs_extra_stops() {
+        // The GPU records keep the size they had when a gradient had two stops.
+        assert_eq!(std::mem::size_of::<GpuBackground>(), 72);
+
+        let stops = [
+            linear_color_stop(rgba(0xff0000ff), 0.0),
+            linear_color_stop(rgba(0x00ff00ff), 0.4),
+            linear_color_stop(rgba(0x12345678), 0.7),
+            linear_color_stop(rgba(0x9abcdef0), 1.0),
+        ];
+        let gpu = GpuBackground::from(&linear_gradient_stops(30.0, &stops));
+        assert_eq!(gpu.tag, BackgroundTag::LinearGradient);
+        assert_eq!(gpu.gradient_angle_or_pattern_height, 30.0);
+        assert_eq!(gpu.stop_count, 4);
+        // The first two stops stay as they are.
+        assert_eq!(gpu.colors, [stops[0], stops[1]]);
+        // The third and fourth are packed into the solid slot: an RGBA8 color, then the
+        // position's float bits.
+        assert_eq!(gpu.solid_or_stops[0], 0x78563412);
+        assert_eq!(gpu.solid_or_stops[1], 0.7f32.to_bits());
+        assert_eq!(gpu.solid_or_stops[2], 0xf0debc9a);
+        assert_eq!(gpu.solid_or_stops[3], 1.0f32.to_bits());
+
+        // A solid color keeps its four components, which the shaders read back as floats.
+        let solid = solid_background(rgba(0x11223344));
+        let gpu = GpuBackground::from(&solid);
+        assert_eq!(gpu.tag, BackgroundTag::Solid);
+        assert_eq!(gpu.stop_count, 0);
+        let hsla = solid.as_solid().unwrap();
+        assert_eq!(
+            gpu.solid_or_stops.map(f32::from_bits),
+            [hsla.h, hsla.s, hsla.l, hsla.a]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "2 to 4 color stops")]
+    fn test_linear_gradient_rejects_one_stop() {
+        linear_gradient_stops(0.0, &[linear_color_stop(black(), 0.0)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "2 to 4 color stops")]
+    fn test_linear_gradient_rejects_five_stops() {
+        linear_gradient_stops(0.0, &[linear_color_stop(black(), 0.0); 5]);
     }
 
     #[test]

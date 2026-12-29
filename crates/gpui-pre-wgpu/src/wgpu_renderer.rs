@@ -2,7 +2,7 @@ use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, Path, Point, PrimitiveBatch,
+    AtlasTextureId, Bounds, DevicePixels, GpuBackground, GpuSpecs, Path, Point, PrimitiveBatch,
     ScaledPixels, Scene, Size, SpatialId, get_gamma_correction_ratios,
 };
 use log::warn;
@@ -161,7 +161,7 @@ struct GpuQuad {
     border_style: gpui::BorderStyle,
     bounds: Bounds<ScaledPixels>,
     content_mask: gpui::ContentMask<ScaledPixels>,
-    background: Background,
+    background: GpuBackground,
     border_color: gpui::Hsla,
     corner_radii: gpui::Corners<ScaledPixels>,
     border_widths: gpui::Edges<ScaledPixels>,
@@ -174,7 +174,7 @@ impl From<&gpui::Quad> for GpuQuad {
             border_style: value.border_style,
             bounds: value.bounds,
             content_mask: value.content_mask,
-            background: value.background,
+            background: GpuBackground::from(&value.background),
             border_color: value.border_color,
             corner_radii: value.corner_radii,
             border_widths: value.border_widths,
@@ -301,7 +301,7 @@ impl From<&gpui::PolychromeSprite> for GpuPolychromeSprite {
 struct PathRasterizationVertex {
     xy_position: Point<ScaledPixels>,
     st_position: Point<f32>,
-    color: Background,
+    color: GpuBackground,
     bounds: Bounds<ScaledPixels>,
 }
 
@@ -2146,13 +2146,14 @@ impl WgpuRenderer {
                 instance_offset,
                 paths.iter().flat_map(|path| {
                     let bounds = path.clipped_bounds();
+                    let color = GpuBackground::from(&path.color);
                     path.vertices
                         .iter()
                         .map(move |v| TransformedPathRasterizationVertex {
                             vertex: PathRasterizationVertex {
                                 xy_position: v.xy_position,
                                 st_position: v.st_position,
-                                color: path.color,
+                                color,
                                 bounds,
                             },
                             spatial_id: gpu_spatial_ref(path.spatial_id, spatial_word_base),
@@ -2167,10 +2168,11 @@ impl WgpuRenderer {
                 instance_offset,
                 paths.iter().flat_map(|path| {
                     let bounds = path.clipped_bounds();
+                    let color = GpuBackground::from(&path.color);
                     path.vertices.iter().map(move |v| PathRasterizationVertex {
                         xy_position: v.xy_position,
                         st_position: v.st_position,
-                        color: path.color,
+                        color,
                         bounds,
                     })
                 }),
