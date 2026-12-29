@@ -221,8 +221,8 @@ impl A11y {
         self.focus_ids.insert(node_id, focus_id);
     }
 
-    /// Report `node_id` as the currently-focused node, if it is present in the
-    /// tree.
+    /// Report `node_id` as the currently-focused node, or the nearest ancestor
+    /// that is present in the tree.
     ///
     /// Must only be called once per frame.
     pub(crate) fn set_focus(&mut self, node_id: NodeId) {
@@ -242,6 +242,11 @@ impl A11y {
             // later focus on a node-less element logs again.
             self.last_focus_without_node = None;
             self.nodes.set_focus(node_id);
+        } else if let Some(ancestor) = self.nodes.current_id() {
+            // The element has no role, such as the editable part inside a text
+            // field that carries the role itself.
+            self.last_focus_without_node = None;
+            self.nodes.set_focus(ancestor);
         } else {
             // The element registered a focus handle and an id, but never got a
             // node because it has no role.
@@ -450,6 +455,14 @@ impl A11yNodeBuilder {
         }
         self.all_nodes.push((id, node));
         true
+    }
+
+    /// The element whose node is on top of the stack, if it is not the root.
+    fn current_id(&self) -> Option<NodeId> {
+        self.ids_stack
+            .last()
+            .copied()
+            .filter(|id| *id != ROOT_NODE_ID)
     }
 
     pub(crate) fn current_node_mut(&mut self) -> Option<&mut accesskit::Node> {
@@ -803,6 +816,19 @@ mod tests {
         let mut builder = new_builder();
         builder.set_focus(NodeId(1));
         builder.set_focus(NodeId(2));
+    }
+
+    // The editable part of a text field has no role of its own, so the field
+    // around it is what a screen reader announces.
+    #[test]
+    fn focus_without_a_role_goes_to_the_nearest_ancestor() {
+        let mut a11y = new_a11y();
+        let field = NodeId(1);
+        let editor = NodeId(2);
+        assert!(a11y.nodes.push(field, test_node()));
+        a11y.set_focusable(editor, FocusId::default());
+        a11y.set_focus(editor);
+        assert_eq!(a11y.nodes.focus, Some(field));
     }
 
     // Focusing a node that was never registered as focusable is a bug: panic in

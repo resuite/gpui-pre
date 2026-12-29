@@ -66,6 +66,9 @@ the element's own `overflow` does not clip it, while ancestor clipping, element 
 `KeystrokeEvent` reports `is_held`, so that keystroke interceptors and observers can tell an
 automatic repeat from a new press.
 
+A focused element without a role reports its nearest ancestor that has one to screen readers,
+instead of the whole window. This covers a text field whose role is on its outer element.
+
 To refresh against a newer snapshot:
 
 1. Extract matching `gpui-pre`, `gpui-pre-apple`, `gpui-pre-macos`, `gpui-pre-wgpu`, and `gpui-pre-windows` crates from crates.io onto a clean branch.
