@@ -66,6 +66,9 @@ the element's own `overflow` does not clip it, while ancestor clipping, element 
 `KeystrokeEvent` reports `is_held`, so that keystroke interceptors and observers can tell an
 automatic repeat from a new press.
 
+`App::active_drag_value` gives listeners the value being dragged, such as files from another
+application.
+
 A focused element without a role reports its nearest ancestor that has one to screen readers,
 instead of the whole window. This covers a text field whose role is on its outer element.
 
