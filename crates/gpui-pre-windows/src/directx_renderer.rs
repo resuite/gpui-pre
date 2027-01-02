@@ -474,17 +474,12 @@ impl DirectXRenderer {
                         transformed,
                     )
                 }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    let transformed = !list.subpixel_sprites[range.start]
-                        .spatial_id
-                        .is_identity();
-                    self.draw_subpixel_sprites(
+                PrimitiveBatch::SubpixelSprites { texture_id, range } => self
+                    .draw_subpixel_sprites(
                         texture_id,
                         offsets.subpixel_sprites + range.start,
                         range.len(),
-                        transformed,
-                    )
-                }
+                    ),
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     let transformed = !list.polychrome_sprites[range.start]
                         .spatial_id
@@ -1243,43 +1238,15 @@ impl DirectXRenderer {
         }
     }
 
+    /// Core paints LCD text only where nothing transforms it.
     fn draw_subpixel_sprites(
         &mut self,
         texture_id: AtlasTextureId,
         start: usize,
         len: usize,
-        transformed: bool,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
-        }
-        if transformed {
-            // Core disables LCD text under transforms; if a transformed
-            // subpixel batch still arrives, draw it with the monochrome
-            // transformed shaders (identical instance layout).
-            let devices = self.devices.as_ref().context("devices missing")?;
-            let texture_view = self.atlas.get_texture_view(texture_id);
-            let batch_params = self
-                .globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?;
-            let Some((states, clips)) = self.spatial_views() else {
-                anyhow::bail!("transformed subpixel sprites without uploaded spatial state");
-            };
-            return self
-                .pipelines
-                .subpixel_sprites
-                .draw_range_with_texture_transformed(
-                    &devices.device_context,
-                    &texture_view,
-                    batch_params,
-                    slice::from_ref(&self.globals.sampler),
-                    states,
-                    clips,
-                    start as u32,
-                    len as u32,
-                );
         }
         let devices = self.devices.as_ref().context("devices missing")?;
         let texture_view = self.atlas.get_texture_view(texture_id);
@@ -1598,15 +1565,10 @@ impl DirectXRenderPipelines {
             512,
             create_blend_state(device)?,
         )?;
-        // Subpixel text never carries a spatial transform (core falls back to
-        // the grayscale atlas under transforms). The transformed shaders are
-        // still wired so an unexpected transformed batch renders instead of
-        // erroring; the layouts are identical to monochrome sprites.
-        let subpixel_sprites = PipelineState::new_with_transformed(
+        let subpixel_sprites = PipelineState::new(
             device,
             "subpixel_sprite_pipeline",
             ShaderModule::SubpixelSprite,
-            Some(ShaderModule::MonochromeSpriteTransformed),
             512,
             create_blend_state_for_subpixel_rendering(device)?,
         )?;

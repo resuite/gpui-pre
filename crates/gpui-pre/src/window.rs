@@ -3892,11 +3892,14 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let previous = mem::replace(&mut self.element_transform, transform);
-        let previous_spatial_id =
-            if self.invalidator.is_painting() {
-                let scale = self.scale_factor();
-                let scene = &mut self.next_frame.scene;
-                let previous_spatial_id = scene.spatial_id;
+        let previous_spatial_id = if self.invalidator.is_painting() {
+            let scale = self.scale_factor();
+            let scene = &mut self.next_frame.scene;
+            let previous_spatial_id = scene.spatial_id;
+            // Deferred elements come through here even when nothing transforms them.
+            scene.spatial_id = if self.element_transform == ElementTransform::default() {
+                crate::SpatialId::IDENTITY
+            } else {
                 let clip_start = scene.transform_clips.len() as u32;
                 scene
                     .transform_clips
@@ -3906,15 +3909,16 @@ impl Window {
                             bounds: clip.bounds.map(|p| ScaledPixels(p.0 * scale)),
                         }
                     }));
-                scene.spatial_id = scene.push_spatial_state(crate::SpatialState {
+                scene.push_spatial_state(crate::SpatialState {
                     matrix: self.element_transform.matrix.scaled(scale),
                     clip_start,
                     clip_count: self.element_transform.clips.len() as u32,
-                });
-                Some(previous_spatial_id)
-            } else {
-                None
+                })
             };
+            Some(previous_spatial_id)
+        } else {
+            None
+        };
         let result = f(self);
         if let Some(previous_spatial_id) = previous_spatial_id {
             self.next_frame.scene.spatial_id = previous_spatial_id;
@@ -4835,7 +4839,7 @@ impl Window {
         // uses the grayscale atlas to avoid colored fringes while moving/scaling.
         // A mask group is painted into its own offscreen picture, where LCD
         // antialiasing would bleed colored fringes onto the mask texture.
-        let subpixel_rendering = self.element_transform.matrix == TransformationMatrix::unit()
+        let subpixel_rendering = self.next_frame.scene.spatial_id.is_identity()
             && !self.next_frame.scene.in_mask()
             && self.should_use_subpixel_rendering(font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
@@ -7882,6 +7886,44 @@ mod tests {
         ] {
             assert_eq!(modes(cx, elements), [ShadowMode::ClippedDrop]);
         }
+    }
+
+    #[gpui::test]
+    fn deferred_elements_are_transformed_only_inside_a_transform(cx: &mut TestAppContext) {
+        struct Transformed(Option<crate::AnyElement>);
+
+        impl Render for Transformed {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().children(self.0.take())
+            }
+        }
+        // Where GPUI transforms nothing, renderers must see no transform: text
+        // with LCD antialiasing is drawn only without one.
+        let mut is_identity = |element: crate::AnyElement| {
+            let (_, cx) = cx.add_window_view(|_, _| Transformed(Some(element)));
+            cx.update(|window, _| {
+                let quads = &window.rendered_frame.scene.quads;
+                assert_eq!(quads.len(), 1);
+                quads[0].spatial_id.is_identity()
+            })
+        };
+        let layer = || crate::deferred(div().size(px(20.)).bg(white())).into_any_element();
+        assert!(is_identity(layer()));
+
+        let half = crate::TransformationMatrix::unit().scale(size(0.5, 0.5));
+        let scaled = canvas(
+            move |bounds, window, cx| {
+                let mut layer = layer();
+                window.with_element_transform(half, |window| {
+                    layer.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx)
+                });
+                layer
+            },
+            move |_, mut layer, window, cx| {
+                window.with_element_transform(half, |window| layer.paint(window, cx))
+            },
+        );
+        assert!(!is_identity(scaled.size(px(20.)).into_any_element()));
     }
 
     #[gpui::test]
